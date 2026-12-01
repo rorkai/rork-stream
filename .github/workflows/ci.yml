@@ -27,4 +27,4 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - run: scripts/build-xcframework.sh
-      - run: xcodebuild -scheme RorkStreamKit -destination 'generic/platform=iOS Simulator' build
+      - run: xcodebuild -scheme RorkStream -destination 'generic/platform=iOS Simulator' build
