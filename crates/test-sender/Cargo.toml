@@ -1,9 +1,9 @@
 [package]
-name = "loopback-sender"
+name = "test-sender"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "A stand-in WebRTC sender that loops an H.264 file and echoes data channel messages"
+description = "A test WebRTC sender that loops an H.264 file and echoes data channel messages"
 publish = false
 
 [target.'cfg(target_vendor = "apple")'.dependencies]

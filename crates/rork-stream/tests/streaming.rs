@@ -1,9 +1,9 @@
-//! Runs the client against the stand-in sender over the loopback interface.
+//! Runs the client against the test sender over the loopback interface.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use loopback_sender::{Sender, Video};
+use test_sender::{Sender, Video};
 use rork_stream::{Config, Handler, Interfaces, Session, State, VideoFrame};
 
 enum Seen {
