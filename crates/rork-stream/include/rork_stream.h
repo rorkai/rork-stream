@@ -32,8 +32,8 @@ typedef struct RorkStreamSession RorkStreamSession;
 
 // The callbacks run on the session's own thread. Pointers they get are valid only during the call.
 // rork_stream_session_stop and rork_stream_session_free wait for that thread to make its last
-// callback, except when called from a callback, where they return at once and the last callback
-// follows after it returns.
+// callback, except when called from a callback, where they return at once and the last callbacks
+// follow after it returns. on_release says when context can be freed.
 typedef struct RorkStreamCallbacks {
     void *context;
     void (*on_state)(void *context, int32_t state);
@@ -41,6 +41,8 @@ typedef struct RorkStreamCallbacks {
     void (*on_channel_open)(void *context, int32_t channel);
     void (*on_channel_close)(void *context, int32_t channel);
     void (*on_channel_data)(void *context, int32_t channel, const uint8_t *data, size_t len, bool binary);
+    // Called exactly once, last, when the session no longer uses context, also when starting fails.
+    void (*on_release)(void *context);
 } RorkStreamCallbacks;
 
 RorkStreamSession *rork_stream_session_new(int32_t interfaces);
@@ -54,7 +56,8 @@ int32_t rork_stream_session_add_audio(const RorkStreamSession *session);
 int32_t rork_stream_session_add_channel(const RorkStreamSession *session, const char *label, bool ordered,
                                         int32_t max_retransmits);
 
-char *rork_stream_session_create_offer(const RorkStreamSession *session);
+// Stores a string the caller frees with rork_stream_string_free in *offer, or null on failure.
+int32_t rork_stream_session_create_offer(const RorkStreamSession *session, char **offer);
 int32_t rork_stream_session_apply_answer(const RorkStreamSession *session, const char *sdp);
 
 int32_t rork_stream_session_start(const RorkStreamSession *session, RorkStreamCallbacks callbacks);

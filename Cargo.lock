@@ -1023,7 +1023,7 @@ dependencies = [
  "if-addrs",
  "mio",
  "str0m",
- "test-sender",
+ "rork-stream-dev-server",
 ]
 
 [[package]]
@@ -1350,7 +1350,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "test-sender"
+name = "rork-stream-dev-server"
 version = "0.1.0"
 dependencies = [
  "str0m",

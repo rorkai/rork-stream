@@ -1,4 +1,4 @@
-//! A test WebRTC sender for testing the client on one machine.
+//! A local WebRTC server that plays the sending side, for developing and testing the client on one machine.
 //!
 //! It answers an offer as an ICE-lite peer (RFC 8445 section 2.5) with one host candidate,
 //! sends a looped H.264 file or synthetic access units at a fixed frame rate, jumps to the next
