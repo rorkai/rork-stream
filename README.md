@@ -12,7 +12,7 @@ offer to the sender and brings back the answer by whatever means the sender spea
 | Path | What it is |
 |---|---|
 | `crates/rork-stream` | The client library, as a Rust API and a C ABI (`include/rork_stream.h`) |
-| `crates/loopback-sender` | A stand-in sender for tests: an ICE-lite peer that loops an H.264 file and echoes data channel messages |
+| `crates/rork-stream-dev-server` | A local server for development and tests: an ICE-lite peer that loops an H.264 file and echoes data channel messages |
 | `Package.swift`, `swift/` | `RorkStreamKit`, the Swift package: the session, a VideoToolbox decoder and a display view |
 | `scripts/build-xcframework.sh` | Builds the library from source into `build/RorkStreamFFI.xcframework` |
 
@@ -80,7 +80,7 @@ The package needs iOS 17 and runs on devices and Apple silicon simulators.
 cargo test
 ```
 
-`crates/rork-stream/tests/loopback.rs` connects the client to the stand-in sender over
+`crates/rork-stream/tests/streaming.rs` connects the client to the dev server over
 127.0.0.1. It checks that 30 KB frames arrive whole and in order and that a data channel
 message comes back.
 

@@ -51,12 +51,23 @@ pub struct RorkStreamCallbacks {
     /// A message arrived on the data channel at `channel`.
     pub on_channel_data:
         Option<extern "C" fn(context: *mut c_void, channel: i32, data: *const u8, len: usize, binary: bool)>,
+    /// The session will not use `context` again. Called exactly once, last, after the start
+    /// call, also when starting fails.
+    pub on_release: Option<extern "C" fn(context: *mut c_void)>,
 }
 
 struct CallbackHandler(RorkStreamCallbacks);
 
 // The header makes the caller promise that `context` may be used from the session's thread.
 unsafe impl Send for CallbackHandler {}
+
+impl Drop for CallbackHandler {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.on_release {
+            f(self.0.context);
+        }
+    }
+}
 
 impl Handler for CallbackHandler {
     fn state(&mut self, state: State) {
@@ -253,22 +264,32 @@ pub unsafe extern "C" fn rork_stream_session_add_channel(
     }
 }
 
-/// Creates the offer. The caller owns the returned string and frees it with
-/// `rork_stream_string_free`. Returns null on failure.
+/// Creates the offer and stores it in `*offer`. The caller owns the string and frees it with
+/// `rork_stream_string_free`. On failure `*offer` is null.
 ///
 /// # Safety
-/// `session` is a live session.
+/// `session` is a live session and `offer` points to writable storage for one pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rork_stream_session_create_offer(session: *const RorkStreamSession) -> *mut c_char {
+pub unsafe extern "C" fn rork_stream_session_create_offer(
+    session: *const RorkStreamSession,
+    offer: *mut *mut c_char,
+) -> i32 {
+    if offer.is_null() {
+        return RORK_STREAM_ERR_ARGUMENT;
+    }
+    unsafe { *offer = ptr::null_mut() };
     let Some(s) = (unsafe { self::session(session) }) else {
-        return ptr::null_mut();
+        return RORK_STREAM_ERR_ARGUMENT;
     };
     match s.session.create_offer() {
-        Ok(sdp) => CString::new(sdp).map(CString::into_raw).unwrap_or(ptr::null_mut()),
-        Err(e) => {
-            s.fail(e);
-            ptr::null_mut()
-        }
+        Ok(sdp) => match CString::new(sdp) {
+            Ok(sdp) => {
+                unsafe { *offer = sdp.into_raw() };
+                RORK_STREAM_OK
+            }
+            Err(_) => RORK_STREAM_ERR_SDP,
+        },
+        Err(e) => s.fail(e),
     }
 }
 
@@ -300,10 +321,11 @@ pub unsafe extern "C" fn rork_stream_session_start(
     session: *const RorkStreamSession,
     callbacks: RorkStreamCallbacks,
 ) -> i32 {
+    let handler = Box::new(CallbackHandler(callbacks));
     let Some(s) = (unsafe { self::session(session) }) else {
         return RORK_STREAM_ERR_ARGUMENT;
     };
-    s.result(s.session.start(Box::new(CallbackHandler(callbacks))))
+    s.result(s.session.start(handler))
 }
 
 /// Queues a message on the data channel at `channel`.
@@ -345,8 +367,8 @@ pub unsafe extern "C" fn rork_stream_session_request_keyframe(session: *const Ro
 }
 
 /// Stops the session and waits for its thread, which makes its last callback before this
-/// returns. Called from a callback, it returns at once, and the thread makes its last callback
-/// after that callback returns, so the context must stay valid until then.
+/// returns. Called from a callback, it returns at once, and the thread makes its last callbacks
+/// after that callback returns. `on_release` says when the context can be freed.
 ///
 /// # Safety
 /// `session` is a live session.
