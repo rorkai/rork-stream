@@ -25,6 +25,9 @@ const WAKER: Token = Token(usize::MAX);
 /// section 3.5 leaves the rate to the receiver, and a sender's encoder can only answer so fast.
 const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(300);
 
+/// How long `stop` lets the closing messages go out before it gives up on them.
+const CLOSE_DRAIN: Duration = Duration::from_millis(200);
+
 /// Settings that hold for the whole session.
 #[derive(Debug, Clone, Default)]
 pub struct Config {
@@ -146,7 +149,6 @@ struct Running {
     channel_count: usize,
     commands: mpsc::Sender<Command>,
     waker: Waker,
-    thread: Option<JoinHandle<()>>,
 }
 
 enum Step {
@@ -164,6 +166,7 @@ pub struct Session {
     config: Config,
     ice_servers: Mutex<Vec<IceServer>>,
     step: Mutex<Step>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Session {
@@ -187,6 +190,7 @@ impl Session {
                 video: None,
                 channels: Vec::new(),
             }))),
+            thread: Mutex::new(None),
         }
     }
 
@@ -203,7 +207,7 @@ impl Session {
 
     /// Adds a receive-only H.264 video section to the offer. A session takes one.
     pub fn add_video(&self) -> Result<(), Error> {
-        self.with_setup(|setup| {
+        self.with_unoffered(|setup| {
             if setup.sections.iter().any(|s| matches!(s, Section::Video)) {
                 return Err(Error::State("the session already has a video section"));
             }
@@ -214,7 +218,7 @@ impl Session {
 
     /// Adds a receive-only Opus audio section to the offer. Its packets are not passed on.
     pub fn add_audio(&self) -> Result<(), Error> {
-        self.with_setup(|setup| {
+        self.with_unoffered(|setup| {
             setup.sections.push(Section::Audio);
             Ok(())
         })
@@ -223,7 +227,7 @@ impl Session {
     /// Adds a data channel and returns its index. With `max_retransmits` the channel gives up on
     /// a message after that many retransmissions (RFC 8831 section 6.1).
     pub fn add_channel(&self, label: &str, ordered: bool, max_retransmits: Option<u16>) -> Result<usize, Error> {
-        self.with_setup(|setup| {
+        self.with_unoffered(|setup| {
             let reliability = match max_retransmits {
                 Some(retransmits) => Reliability::MaxRetransmits { retransmits },
                 None => Reliability::Reliable,
@@ -248,10 +252,7 @@ impl Session {
     /// The offer is complete when it returns, so it suits signaling without trickle ICE.
     pub fn create_offer(&self) -> Result<String, Error> {
         let interfaces = self.config.interfaces;
-        self.with_setup(|setup| {
-            if setup.pending.is_some() || setup.answered {
-                return Err(Error::State("the session already offered"));
-            }
+        self.with_unoffered(|setup| {
             for ip in net::local_addresses(interfaces)? {
                 let Ok(socket) = net::bind(ip) else { continue };
                 let addr = socket.local_addr()?;
@@ -287,11 +288,11 @@ impl Session {
     /// Applies the remote side's answer to the offer.
     pub fn apply_answer(&self, sdp: &str) -> Result<(), Error> {
         self.with_setup(|setup| {
-            let pending = setup
-                .pending
-                .take()
-                .ok_or(Error::State("there is no offer to answer"))?;
+            if setup.pending.is_none() {
+                return Err(Error::State("there is no offer to answer"));
+            }
             let answer = SdpAnswer::from_sdp_string(sdp).map_err(|e| Error::Sdp(e.to_string()))?;
+            let pending = setup.pending.take().expect("checked above");
             setup
                 .rtc
                 .sdp_api()
@@ -332,8 +333,8 @@ impl Session {
             channel_count,
             commands,
             waker,
-            thread: Some(thread),
         });
+        *self.thread.lock().unwrap() = Some(thread);
         Ok(())
     }
 
@@ -357,15 +358,25 @@ impl Session {
         self.command(Command::RequestKeyframe)
     }
 
-    /// Ends the session and waits for its thread. The handler gets `Closed` before this returns.
+    /// Ends the session and waits for its thread, which makes its last call, `Closed`, before
+    /// this returns. Called from a handler method, it returns at once instead, and the thread ends
+    /// after that method returns.
     pub fn stop(&self) {
         let previous = std::mem::replace(&mut *self.step.lock().unwrap(), Step::Stopped);
-        if let Step::Running(mut running) = previous {
+        if let Step::Running(running) = previous {
             let _ = running.commands.send(Command::Stop);
             let _ = running.waker.wake();
-            if let Some(thread) = running.thread.take() {
-                let _ = thread.join();
-            }
+        }
+        // Holding the lock while joining makes a concurrent `stop` wait for the thread too.
+        let mut thread = self.thread.lock().unwrap();
+        if thread
+            .as_ref()
+            .is_some_and(|t| t.thread().id() == std::thread::current().id())
+        {
+            return;
+        }
+        if let Some(thread) = thread.take() {
+            let _ = thread.join();
         }
     }
 
@@ -380,6 +391,15 @@ impl Session {
             .map_err(|_| Error::State("the session ended"))?;
         running.waker.wake()?;
         Ok(())
+    }
+
+    fn with_unoffered<T>(&self, f: impl FnOnce(&mut Setup) -> Result<T, Error>) -> Result<T, Error> {
+        self.with_setup(|setup| {
+            if setup.pending.is_some() || setup.answered {
+                return Err(Error::State("the session already offered"));
+            }
+            f(setup)
+        })
     }
 
     fn with_setup<T>(&self, f: impl FnOnce(&mut Setup) -> Result<T, Error>) -> Result<T, Error> {
@@ -435,7 +455,13 @@ impl Loop {
     fn run(&mut self, handler: &mut dyn Handler) {
         self.set_state(handler, State::Checking);
         let mut events = Events::with_capacity(16);
+        let mut ready = Vec::new();
         let mut buf = vec![0u8; 2048];
+        // str0m needs a full drain to `Output::Timeout` after every input, write or request
+        // (str0m 0.26 crate documentation, "Sans-IO"), so each mutation below is followed by one.
+        let Some(mut deadline) = self.drain(handler) else {
+            return self.set_state(handler, State::Closed);
+        };
         loop {
             while let Ok(command) = self.inbox.try_recv() {
                 match command {
@@ -445,49 +471,64 @@ impl Loop {
                         }
                     }
                     Command::RequestKeyframe => self.request_keyframe(Instant::now(), true),
-                    Command::Stop => {
-                        self.rtc.disconnect();
-                        self.set_state(handler, State::Closed);
-                        return;
-                    }
+                    Command::Stop => return self.close(handler),
                 }
+                let Some(next) = self.drain(handler) else {
+                    return self.set_state(handler, State::Closed);
+                };
+                deadline = next;
             }
-
-            let deadline = match self.drain(handler) {
-                Some(deadline) => deadline,
-                None => {
-                    self.set_state(handler, State::Closed);
-                    return;
-                }
-            };
 
             let timeout = deadline.saturating_duration_since(Instant::now());
             if let Err(e) = self.poll.poll(&mut events, Some(timeout))
                 && e.kind() != io::ErrorKind::Interrupted
             {
-                self.set_state(handler, State::Closed);
-                return;
+                return self.set_state(handler, State::Closed);
             }
-            for event in events.iter() {
-                let Some(socket) = self.sockets.get(event.token().0) else {
-                    continue;
-                };
-                let destination = self.addresses[event.token().0];
+            ready.clear();
+            ready.extend(events.iter().map(|e| e.token().0).filter(|i| *i < self.sockets.len()));
+            for &i in &ready {
                 loop {
-                    match socket.recv_from(&mut buf) {
-                        Ok((n, source)) => {
-                            let Ok(receive) = Receive::new(Protocol::Udp, source, destination, &buf[..n]) else {
-                                continue;
-                            };
-                            let _ = self.rtc.handle_input(Input::Receive(Instant::now(), receive));
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    let (n, source) = match self.sockets[i].recv_from(&mut buf) {
+                        Ok(received) => received,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
-                    }
+                    };
+                    let Ok(receive) = Receive::new(Protocol::Udp, source, self.addresses[i], &buf[..n]) else {
+                        continue;
+                    };
+                    let _ = self.rtc.handle_input(Input::Receive(Instant::now(), receive));
+                    let Some(next) = self.drain(handler) else {
+                        return self.set_state(handler, State::Closed);
+                    };
+                    deadline = next;
                 }
             }
-            let _ = self.rtc.handle_input(Input::Timeout(Instant::now()));
+            if Instant::now() >= deadline {
+                let _ = self.rtc.handle_input(Input::Timeout(Instant::now()));
+                let Some(next) = self.drain(handler) else {
+                    return self.set_state(handler, State::Closed);
+                };
+                deadline = next;
+            }
         }
+    }
+
+    /// Sends DTLS close_notify and the SCTP shutdown, so the sender learns at once that the
+    /// viewer left, then reports `Closed`.
+    fn close(&mut self, handler: &mut dyn Handler) {
+        if self.rtc.close().is_ok() {
+            let limit = Instant::now() + CLOSE_DRAIN;
+            while let Some(deadline) = self.drain(handler) {
+                let now = Instant::now();
+                if now >= limit {
+                    break;
+                }
+                std::thread::sleep(deadline.min(limit).saturating_duration_since(now));
+                let _ = self.rtc.handle_input(Input::Timeout(Instant::now()));
+            }
+        }
+        self.set_state(handler, State::Closed);
     }
 
     /// Sends what str0m has queued and hands out its events. Returns when str0m next needs a
@@ -531,7 +572,7 @@ impl Loop {
                 if !data.contiguous {
                     self.awaiting_keyframe = true;
                 }
-                if keyframe {
+                if self.awaiting_keyframe && keyframe && starts_picture(&data.data) {
                     self.awaiting_keyframe = false;
                 }
                 if self.awaiting_keyframe {
@@ -585,5 +626,42 @@ impl Loop {
         {
             self.last_keyframe_request = Some(now);
         }
+    }
+}
+
+/// Whether an access unit's first IDR slice starts at macroblock 0, so the picture is whole from
+/// its top. A frame whose leading slices were lost still counts as a key frame by NAL type.
+/// `first_mb_in_slice` is the slice header's first field, an Exp-Golomb code that is the single
+/// bit 1 for 0 (ITU-T H.264 sections 7.3.3 and 9.1).
+fn starts_picture(access_unit: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 4 < access_unit.len() {
+        if access_unit[i..i + 3] == [0, 0, 1] {
+            let header = access_unit[i + 3];
+            if header & 0x1f == 5 {
+                return access_unit[i + 4] & 0x80 != 0;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::starts_picture;
+
+    #[test]
+    fn a_key_frame_resumes_video_only_from_its_first_slice() {
+        let whole = [
+            0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce, 0, 0, 0, 1, 0x65, 0x88, 0x84,
+        ];
+        let tail_slice = [0, 0, 0, 1, 0x65, 0x41, 0x9a];
+        let p_frame = [0, 0, 0, 1, 0x41, 0x9a, 0x02];
+        assert!(starts_picture(&whole));
+        assert!(!starts_picture(&tail_slice));
+        assert!(!starts_picture(&p_frame));
     }
 }

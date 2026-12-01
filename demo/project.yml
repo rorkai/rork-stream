@@ -1,11 +1,11 @@
-# Generates StreamDemo.xcodeproj with `xcodegen generate` (https://github.com/yonaskolb/XcodeGen).
-name: StreamDemo
+# Generates RorkStreamDemo.xcodeproj with `xcodegen generate` (https://github.com/yonaskolb/XcodeGen).
+name: RorkStreamDemo
 options:
-  bundleIdPrefix: dev.streamdemo
+  bundleIdPrefix: dev.rorkstream
   deploymentTarget:
     iOS: "17.0"
 packages:
-  RorkStreamKit:
+  RorkStream:
     path: ..
 settings:
   base:
@@ -19,28 +19,28 @@ settings:
     # The library is built for Apple silicon simulators only.
     EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
 targets:
-  StreamDemo:
+  RorkStreamDemo:
     type: application
     platform: iOS
-    sources: [StreamDemo]
+    sources: [RorkStreamDemo]
     dependencies:
-      - package: RorkStreamKit
+      - package: RorkStream
     info:
-      path: StreamDemo/Info.plist
+      path: RorkStreamDemo/Info.plist
       properties:
         UILaunchScreen: {}
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
-        NSLocalNetworkUsageDescription: The demo connects to a test sender on your network.
+        NSLocalNetworkUsageDescription: The demo connects to a stream server on your network.
   # The two size targets differ only in linking the package, so their executables measure what
   # the library adds to a Release app.
-  SizeProbe:
+  RorkStreamSizeLinked:
     type: application
     platform: iOS
-    sources: [SizeProbe]
+    sources: [RorkStreamSizeLinked]
     dependencies:
-      - package: RorkStreamKit
-  SizeBaseline:
+      - package: RorkStream
+  RorkStreamSizeEmpty:
     type: application
     platform: iOS
-    sources: [SizeBaseline]
+    sources: [RorkStreamSizeEmpty]

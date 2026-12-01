@@ -1,13 +1,13 @@
 import CoreMedia
 import Foundation
 import Observation
-import RorkStreamKit
+import RorkStream
 
-/// Connects to a sender, shows its video and measures the session.
+/// Connects to a stream server, shows its video and measures the session.
 ///
 /// Signaling is one `POST` of the offer that answers `201` with the SDP answer. Touches go out
 /// on the `input` channel as `seq u32 | sent ms u32 | phase u8 | x u16 | y u16`, all big-endian,
-/// and the sender echoes them, which gives the round trip.
+/// and the server echoes them, which gives the round trip.
 @MainActor
 @Observable
 final class StreamModel {
@@ -26,105 +26,138 @@ final class StreamModel {
     /// The view frames go to. The view sets it when it appears.
     weak var videoView: StreamVideoView?
 
+    // Each connect or disconnect starts a new attempt, and anything an older attempt reports
+    // afterwards is ignored.
+    private var attempt = 0
     private var session: StreamSession?
     private var input: StreamSession.Channel?
+    private var inputOpen = false
     private var receiver: Receiver?
     private var started = ContinuousClock.now
     private var sequence: UInt32 = 0
-    private let clock = ContinuousClock()
+    private var outstanding: [UInt32: UInt32] = [:]
     private let epoch = ContinuousClock.now
 
-    var isRunning: Bool {
-        session != nil
+    /// Whether a session runs or is being set up.
+    var isActive: Bool {
+        session != nil || status == .connecting
     }
 
     /// Offers, posts the offer to `url`, applies the answer and starts the session.
     ///
     /// - Parameters:
-    ///   - url: The sender's offer endpoint.
+    ///   - url: The server's offer endpoint.
     ///   - loopback: Whether to gather only the loopback address.
-    func connect(to url: URL, loopback: Bool) async {
+    ///   - tapped: When the user asked to connect, which the timings count from.
+    func connect(to url: URL, loopback: Bool, tapped: ContinuousClock.Instant = .now) async {
         disconnect()
+        let id = attempt
         metrics = Metrics()
         status = .connecting
-        started = ContinuousClock.now
+        started = tapped
         let session = StreamSession(interfaces: loopback ? .loopback : .all)
         do {
             try session.addVideo()
             try session.addAudio()
             _ = try session.addChannel(label: "events")
-            input = try session.addChannel(label: "input", ordered: false, maxRetransmits: 0)
+            let input = try session.addChannel(label: "input", ordered: false, maxRetransmits: 0)
             let offer = try session.createOffer()
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
             request.setValue("application/sdp", forHTTPHeaderField: "Content-Type")
             request.httpBody = Data(offer.utf8)
+            let posted = ContinuousClock.now
             let (body, response) = try await URLSession.shared.data(for: request)
+            guard id == attempt else { return }
             guard (response as? HTTPURLResponse)?.statusCode == 201 else {
                 throw URLError(.badServerResponse)
             }
-            metrics.answerAfter = ContinuousClock.now - started
+            metrics.exchange = ContinuousClock.now - posted
             try session.applyAnswer(String(decoding: body, as: UTF8.self))
-            let receiver = Receiver(model: self)
+            let receiver = Receiver(model: self, session: session, attempt: id)
             try session.start(delegate: receiver)
             self.receiver = receiver
             self.session = session
+            self.input = input
         } catch {
+            guard id == attempt else { return }
             status = .failed(String(describing: error))
         }
     }
 
-    /// Stops the session.
+    /// Stops the session, or abandons the one being set up.
     func disconnect() {
+        attempt += 1
         session?.stop()
         session = nil
         receiver = nil
         input = nil
-        if case .state = status {
+        inputOpen = false
+        outstanding = [:]
+        if status != .idle, !isFailed {
             status = .idle
         }
     }
 
-    /// Sends a touch at a point in the video's pixels.
+    private var isFailed: Bool {
+        if case .failed = status { true } else { false }
+    }
+
+    /// Sends a touch at a point in the video's pixels once the input channel is open.
     ///
     /// - Parameters:
     ///   - phase: 0 for down, 1 for up, 2 for a move.
     ///   - point: The point in video pixels.
     func sendTouch(phase: UInt8, at point: CGPoint) {
-        guard let session, let input else { return }
+        guard let session, let input, inputOpen else { return }
         sequence &+= 1
+        let sent = nowMilliseconds()
         var message = Data()
         message.appendBigEndian(sequence)
-        message.appendBigEndian(nowMilliseconds())
+        message.appendBigEndian(sent)
         message.append(phase)
         message.appendBigEndian(UInt16(clamping: Int(point.x)))
         message.appendBigEndian(UInt16(clamping: Int(point.y)))
-        try? session.send(message, on: input)
+        guard (try? session.send(message, on: input)) != nil else { return }
+        outstanding[sequence] = sent
         metrics.touchesSent += 1
     }
 
-    fileprivate func changed(_ state: StreamSession.State) {
+    fileprivate func changed(_ state: StreamSession.State, attempt id: Int) {
+        guard id == attempt else { return }
         status = .state(state)
         if state == .connected, metrics.connectedAfter == nil {
             metrics.connectedAfter = ContinuousClock.now - started
         }
     }
 
-    fileprivate func show(_ frame: H264Decoder.Frame) {
-        if metrics.firstFrameAfter == nil {
-            metrics.firstFrameAfter = ContinuousClock.now - started
-            if let format = CMSampleBufferGetFormatDescription(frame.sampleBuffer) {
-                let dimensions = CMVideoFormatDescriptionGetDimensions(format)
-                videoSize = CGSize(width: Int(dimensions.width), height: Int(dimensions.height))
+    fileprivate func opened(_ channel: StreamSession.Channel, attempt id: Int) {
+        guard id == attempt, channel == input else { return }
+        inputOpen = true
+    }
+
+    fileprivate func show(_ frame: H264Decoder.Frame, attempt id: Int) {
+        guard id == attempt, let videoView else { return }
+        if let format = CMSampleBufferGetFormatDescription(frame.sampleBuffer) {
+            let dimensions = CMVideoFormatDescriptionGetDimensions(format)
+            let size = CGSize(width: Int(dimensions.width), height: Int(dimensions.height))
+            if size != videoSize {
+                videoSize = size
             }
         }
-        videoView?.enqueue(frame.sampleBuffer)
+        videoView.enqueue(frame.sampleBuffer)
+        if metrics.firstFrameAfter == nil {
+            metrics.firstFrameAfter = ContinuousClock.now - started
+        }
         metrics.record(decode: frame.decodeDuration)
     }
 
-    fileprivate func echoed(_ data: Data) {
-        guard data.count >= 8 else { return }
-        let sent = data.readBigEndianUInt32(at: 4)
+    fileprivate func received(_ data: Data, on channel: StreamSession.Channel, binary: Bool, attempt id: Int) {
+        guard id == attempt, channel == input, binary, data.count >= 8,
+              let sent = outstanding.removeValue(forKey: data.readBigEndianUInt32(at: 0))
+        else {
+            return
+        }
         metrics.record(echo: Int(nowMilliseconds() &- sent))
     }
 
@@ -136,7 +169,8 @@ final class StreamModel {
 
 /// What the demo measures in one session.
 struct Metrics {
-    var answerAfter: Duration?
+    /// The HTTP request that carries the offer and brings back the answer.
+    var exchange: Duration?
     var connectedAfter: Duration?
     var firstFrameAfter: Duration?
     var frames = 0
@@ -182,7 +216,7 @@ struct Metrics {
             duration.map { String(format: "%.1f", milliseconds($0)) } ?? "null"
         }
         return """
-        {"answerMs":\(ms(answerAfter)),"connectedMs":\(ms(connectedAfter)),"firstFrameMs":\(ms(firstFrameAfter)),\
+        {"exchangeMs":\(ms(exchange)),"connectedMs":\(ms(connectedAfter)),"firstFrameMs":\(ms(firstFrameAfter)),\
         "frames":\(frames),"fps":\(String(format: "%.1f", framesPerSecond)),\
         "decodeMs":\(String(format: "%.2f", averageDecodeMilliseconds)),"touches":\(touchesSent),\
         "echoes":\(echoes.count),"echoP50Ms":\(echoPercentile(0.5).map(String.init) ?? "null"),\
@@ -196,33 +230,44 @@ func milliseconds(_ duration: Duration) -> Double {
 }
 
 /// Forwards the session's callbacks: video to the decoder, the rest to the model on the main
-/// actor.
+/// actor, tagged with the attempt they belong to.
 private final class Receiver: StreamSessionDelegate, @unchecked Sendable {
     private weak var model: StreamModel?
     private let decoder: H264Decoder
+    private let attempt: Int
 
     @MainActor
-    init(model: StreamModel) {
+    init(model: StreamModel, session: StreamSession, attempt: Int) {
         self.model = model
-        decoder = H264Decoder { [weak model] frame in
-            Task { @MainActor in model?.show(frame) }
-        }
+        self.attempt = attempt
+        decoder = H264Decoder(
+            output: { [weak model] frame in
+                Task { @MainActor in model?.show(frame, attempt: attempt) }
+            },
+            keyframeNeeded: { [weak session] in
+                try? session?.requestKeyframe()
+            },
+        )
     }
 
     func session(_: StreamSession, didChange state: StreamSession.State) {
-        Task { @MainActor [weak model] in model?.changed(state) }
+        Task { @MainActor [weak model, attempt] in model?.changed(state, attempt: attempt) }
     }
 
     func session(_: StreamSession, didReceive accessUnit: AccessUnit) {
         decoder.decode(accessUnit)
     }
 
-    func session(_: StreamSession, didOpen _: StreamSession.Channel) {}
+    func session(_: StreamSession, didOpen channel: StreamSession.Channel) {
+        Task { @MainActor [weak model, attempt] in model?.opened(channel, attempt: attempt) }
+    }
 
     func session(_: StreamSession, didClose _: StreamSession.Channel) {}
 
-    func session(_: StreamSession, didReceive data: Data, on _: StreamSession.Channel, binary _: Bool) {
-        Task { @MainActor [weak model] in model?.echoed(data) }
+    func session(_: StreamSession, didReceive data: Data, on channel: StreamSession.Channel, binary: Bool) {
+        Task { @MainActor [weak model, attempt] in
+            model?.received(data, on: channel, binary: binary, attempt: attempt)
+        }
     }
 }
 

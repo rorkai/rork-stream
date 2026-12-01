@@ -1,4 +1,4 @@
-import RorkStreamKit
+import RorkStream
 import SwiftUI
 
 /// The video, the numbers, and a connect button.
@@ -24,11 +24,12 @@ struct ContentView: View {
                         .textInputAutocapitalization(.never)
                     Toggle("Loopback", isOn: $loopback)
                         .labelsHidden()
-                    Button(model.isRunning ? "Stop" : "Connect") {
-                        if model.isRunning {
+                    Button(model.isActive ? "Stop" : "Connect") {
+                        if model.isActive {
                             model.disconnect()
                         } else if let url = URL(string: address) {
-                            Task { await model.connect(to: url, loopback: loopback) }
+                            let tapped = ContinuousClock.now
+                            Task { await model.connect(to: url, loopback: loopback, tapped: tapped) }
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -58,15 +59,24 @@ struct ContentView: View {
 
     private func runUnattended() async {
         let arguments = UserDefaults.standard
-        guard let target = arguments.string(forKey: "autoconnect"), let url = URL(string: target) else { return }
-        await model.connect(to: url, loopback: true)
+        guard let target = arguments.string(forKey: "connect"), let url = URL(string: target) else { return }
+        // The loopback interface only reaches a server on this machine, or on the Mac that runs
+        // the simulator.
+        let local = ["127.0.0.1", "localhost"].contains(url.host() ?? "")
+        await model.connect(to: url, loopback: local)
         let reportAfter = arguments.double(forKey: "report-after")
         let deadline = ContinuousClock.now + .seconds(reportAfter > 0 ? reportAfter : 10)
-        while ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(100))
-            if arguments.bool(forKey: "autotouch"), model.videoSize != .zero {
-                model.sendTouch(phase: 2, at: CGPoint(x: model.videoSize.width / 2, y: model.videoSize.height / 2))
+        let lastTouch = deadline - .milliseconds(500)
+        do {
+            while ContinuousClock.now < lastTouch {
+                try await Task.sleep(for: .milliseconds(100))
+                if arguments.bool(forKey: "touches"), model.videoSize != .zero {
+                    model.sendTouch(phase: 2, at: CGPoint(x: model.videoSize.width / 2, y: model.videoSize.height / 2))
+                }
             }
+            try await Task.sleep(until: deadline)
+        } catch {
+            return
         }
         print("METRICS \(model.metrics.json)")
         fflush(stdout)
@@ -90,28 +100,42 @@ private struct VideoView: UIViewRepresentable {
 private final class TouchVideoView: StreamVideoView {
     weak var model: StreamModel?
 
+    // A touch that starts on the picture is followed to its end, and its later points stay on
+    // the last position inside the picture, so the server always gets a down and an up.
+    private var tracking: UITouch?
+    private var lastPoint = CGPoint.zero
+
     override func touchesBegan(_ touches: Set<UITouch>, with _: UIEvent?) {
-        send(touches, phase: 0)
-    }
-
-    override func touchesMoved(_ touches: Set<UITouch>, with _: UIEvent?) {
-        send(touches, phase: 2)
-    }
-
-    override func touchesEnded(_ touches: Set<UITouch>, with _: UIEvent?) {
-        send(touches, phase: 1)
-    }
-
-    override func touchesCancelled(_ touches: Set<UITouch>, with _: UIEvent?) {
-        send(touches, phase: 1)
-    }
-
-    private func send(_ touches: Set<UITouch>, phase: UInt8) {
-        guard let model, let touch = touches.first,
+        guard tracking == nil, let model, let touch = touches.first,
               let point = videoPoint(for: touch.location(in: self), videoSize: model.videoSize)
         else {
             return
         }
-        model.sendTouch(phase: phase, at: point)
+        tracking = touch
+        lastPoint = point
+        model.sendTouch(phase: 0, at: point)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with _: UIEvent?) {
+        follow(touches, phase: 2)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with _: UIEvent?) {
+        follow(touches, phase: 1)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with _: UIEvent?) {
+        follow(touches, phase: 1)
+    }
+
+    private func follow(_ touches: Set<UITouch>, phase: UInt8) {
+        guard let model, let tracking, touches.contains(tracking) else { return }
+        if let point = videoPoint(for: tracking.location(in: self), videoSize: model.videoSize) {
+            lastPoint = point
+        }
+        model.sendTouch(phase: phase, at: lastPoint)
+        if phase == 1 {
+            self.tracking = nil
+        }
     }
 }

@@ -1,11 +1,11 @@
 //! Serves `POST /offer` and streams a looped H.264 file to one viewer.
 //!
-//! Usage: `loopback-sender [--listen 127.0.0.1:8189] [--ip 127.0.0.1] [--fps 30] <file.h264>`.
+//! Usage: `rork-stream-dev-server [--listen 127.0.0.1:8189] [--ip 127.0.0.1] [--fps 30] <file.h264>`.
 //! Without a file it sends synthetic frames, which depacketize but do not decode.
 
 use std::net::{IpAddr, TcpListener};
 
-use loopback_sender::{Sender, Video};
+use rork_stream_dev_server::{Sender, Video};
 
 fn main() -> std::io::Result<()> {
     let mut listen = "127.0.0.1:8189".to_owned();
@@ -26,6 +26,10 @@ fn main() -> std::io::Result<()> {
             "--fps" => fps = args.next().expect("--fps needs a number").parse().expect("a number"),
             path => file = Some(path.to_owned()),
         }
+    }
+    if fps == 0 {
+        eprintln!("--fps must be at least 1");
+        std::process::exit(2);
     }
     let video = match file {
         Some(path) => Video::from_annex_b(&std::fs::read(&path)?, fps)?,

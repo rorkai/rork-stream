@@ -45,8 +45,9 @@ public final class StreamSession: @unchecked Sendable {
     }
 
     private let handle: OpaquePointer
-    private var callbackBox: Unmanaged<CallbackBox>?
-    private let lock = NSLock()
+    // The library keeps one last error per session, so a call and the read of its error must not
+    // interleave with another thread's call.
+    private let callLock = NSLock()
 
     /// Creates a session that has not offered anything yet.
     ///
@@ -69,21 +70,21 @@ public final class StreamSession: @unchecked Sendable {
     ///   - credential: The credential's password, if the server needs one.
     /// - Throws: ``Failure`` when the library refuses the server.
     public func addICEServer(url: String, username: String? = nil, credential: String? = nil) throws {
-        try check(rork_stream_session_add_ice_server(handle, url, username, credential))
+        try call { rork_stream_session_add_ice_server(handle, url, username, credential) }
     }
 
     /// Adds the receive-only H.264 video section.
     ///
     /// - Throws: ``Failure`` after the offer or when the session already has video.
     public func addVideo() throws {
-        try check(rork_stream_session_add_video(handle))
+        try call { rork_stream_session_add_video(handle) }
     }
 
     /// Adds a receive-only Opus audio section, whose packets are not passed on.
     ///
     /// - Throws: ``Failure`` after the offer.
     public func addAudio() throws {
-        try check(rork_stream_session_add_audio(handle))
+        try call { rork_stream_session_add_audio(handle) }
     }
 
     /// Adds a data channel.
@@ -96,8 +97,9 @@ public final class StreamSession: @unchecked Sendable {
     /// - Returns: The channel, to send on and to match in delegate calls.
     /// - Throws: ``Failure`` after the offer.
     public func addChannel(label: String, ordered: Bool = true, maxRetransmits: UInt16? = nil) throws -> Channel {
-        let index = rork_stream_session_add_channel(handle, label, ordered, maxRetransmits.map(Int32.init) ?? -1)
-        try check(index)
+        let index = try call {
+            rork_stream_session_add_channel(handle, label, ordered, maxRetransmits.map(Int32.init) ?? -1)
+        }
         return Channel(index: index)
     }
 
@@ -106,9 +108,9 @@ public final class StreamSession: @unchecked Sendable {
     /// - Returns: The SDP offer.
     /// - Throws: ``Failure`` when no local address works or the session already offered.
     public func createOffer() throws -> String {
-        guard let pointer = rork_stream_session_create_offer(handle) else {
-            throw failure(RORK_STREAM_ERR_STATE)
-        }
+        var pointer: UnsafeMutablePointer<CChar>?
+        try call { rork_stream_session_create_offer(handle, &pointer) }
+        guard let pointer else { throw Failure(code: RORK_STREAM_ERR_SDP, description: "no offer") }
         defer { rork_stream_string_free(pointer) }
         return String(cString: pointer)
     }
@@ -118,10 +120,10 @@ public final class StreamSession: @unchecked Sendable {
     /// - Parameter sdp: The SDP answer.
     /// - Throws: ``Failure`` when the answer does not parse or does not fit the offer.
     public func applyAnswer(_ sdp: String) throws {
-        try check(rork_stream_session_apply_answer(handle, sdp))
+        try call { rork_stream_session_apply_answer(handle, sdp) }
     }
 
-    /// Starts the session. The delegate is held strongly until the session stops.
+    /// Starts the session. The delegate is held strongly until the session's thread is done with it.
     ///
     /// - Parameter delegate: The receiver of state changes, video and channel messages.
     /// - Throws: ``Failure`` before an answer or when the session already started.
@@ -156,12 +158,10 @@ public final class StreamSession: @unchecked Sendable {
             let bytes = data.map { Data(bytes: $0, count: length) } ?? Data()
             box.delegate.session(session, didReceive: bytes, on: Channel(index: channel), binary: binary)
         }
-        let result = rork_stream_session_start(handle, callbacks)
-        guard result == RORK_STREAM_OK else {
-            box.release()
-            throw failure(result)
+        callbacks.on_release = { context in
+            Unmanaged<CallbackBox>.fromOpaque(context!).release()
         }
-        lock.withLock { callbackBox = box }
+        try call { rork_stream_session_start(handle, callbacks) }
     }
 
     /// Queues a message on a data channel. A message that finds the channel closed or its
@@ -173,45 +173,43 @@ public final class StreamSession: @unchecked Sendable {
     ///   - binary: Whether to send it as binary rather than text.
     /// - Throws: ``Failure`` when the session is not running.
     public func send(_ data: Data, on channel: Channel, binary: Bool = true) throws {
-        let result = data.withUnsafeBytes { buffer in
-            rork_stream_session_send(
-                handle,
-                channel.index,
-                buffer.bindMemory(to: UInt8.self).baseAddress,
-                buffer.count,
-                binary,
-            )
+        try call {
+            data.withUnsafeBytes { buffer in
+                rork_stream_session_send(
+                    handle,
+                    channel.index,
+                    buffer.bindMemory(to: UInt8.self).baseAddress,
+                    buffer.count,
+                    binary,
+                )
+            }
         }
-        try check(result)
     }
 
     /// Asks the sender for a key frame with a picture loss indication.
     ///
     /// - Throws: ``Failure`` when the session is not running.
     public func requestKeyframe() throws {
-        try check(rork_stream_session_request_keyframe(handle))
+        try call { rork_stream_session_request_keyframe(handle) }
     }
 
-    /// Ends the session and waits for its thread. The delegate gets ``State/closed`` first.
-    /// Never call it from a delegate method.
+    /// Ends the session. The delegate gets ``State/closed`` last. Called from anywhere else, it
+    /// waits for the session's thread. Called from a delegate method, it returns at once and the
+    /// remaining callbacks follow after that method returns.
     public func stop() {
         rork_stream_session_stop(handle)
-        let box = lock.withLock {
-            defer { callbackBox = nil }
-            return callbackBox
-        }
-        box?.release()
     }
 
-    private func check(_ result: Int32) throws {
-        if result < 0 {
-            throw failure(result)
+    @discardableResult
+    private func call(_ body: () -> Int32) throws -> Int32 {
+        try callLock.withLock {
+            let result = body()
+            guard result >= 0 else {
+                let message = rork_stream_session_last_error(handle).map { String(cString: $0) } ?? ""
+                throw Failure(code: result, description: message)
+            }
+            return result
         }
-    }
-
-    private func failure(_ code: Int32) -> Failure {
-        let message = rork_stream_session_last_error(handle).map { String(cString: $0) } ?? ""
-        return Failure(code: code, description: message)
     }
 }
 

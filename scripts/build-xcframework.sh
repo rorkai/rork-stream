@@ -8,6 +8,7 @@ set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 out="$root/build"
+target_dir="${CARGO_TARGET_DIR:-$root/target}"
 export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 
 # The Apple crypto backend compiles a small Swift bridge with whatever `swiftc` is first on PATH.
@@ -35,10 +36,9 @@ module RorkStreamFFI {
 }
 MAP
 
-args=""
+set --
 for target in $targets; do
-    args="$args -library $root/target/$target/release/librork_stream.a -headers $out/headers"
+    set -- "$@" -library "$target_dir/$target/release/librork_stream.a" -headers "$out/headers"
 done
-# shellcheck disable=SC2086
-xcodebuild -create-xcframework $args -output "$out/RorkStreamFFI.xcframework"
+xcodebuild -create-xcframework "$@" -output "$out/RorkStreamFFI.xcframework"
 echo "built $out/RorkStreamFFI.xcframework"

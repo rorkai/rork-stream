@@ -1,4 +1,4 @@
-//! A stand-in WebRTC sender for testing the client on one machine.
+//! A local WebRTC server that plays the sending side, for developing and testing the client on one machine.
 //!
 //! It answers an offer as an ICE-lite peer (RFC 8445 section 2.5) with one host candidate,
 //! sends a looped H.264 file or synthetic access units at a fixed frame rate, jumps to the next
@@ -73,13 +73,14 @@ impl Video {
     }
 
     /// Frames that depacketize like H.264 but do not decode: a key frame every `gop` frames,
-    /// each about `size` bytes, so large ones span many RTP packets. Each frame's first payload
-    /// byte after the NAL header is its index, so a receiver can check the order.
+    /// each about `size` bytes, so large ones span many RTP packets. After the NAL header, a byte
+    /// that reads as a slice starting at macroblock 0, then the frame's index, so a receiver can
+    /// check the order.
     pub fn synthetic(count: usize, gop: usize, size: usize, fps: u32) -> Video {
         let frames = (0..count)
             .map(|i| {
                 let keyframe = i % gop == 0;
-                let mut data = vec![0, 0, 0, 1, if keyframe { 0x65 } else { 0x41 }, i as u8];
+                let mut data = vec![0, 0, 0, 1, if keyframe { 0x65 } else { 0x41 }, 0x80, i as u8];
                 data.extend((0..size).map(|j| (j % 251) as u8 | 1));
                 Frame {
                     data: data.into(),
@@ -115,6 +116,9 @@ fn nal_units(stream: &[u8]) -> Vec<&[u8]> {
         .filter(|nal| !nal.is_empty())
         .collect()
 }
+
+/// The largest offer the sender reads. A browser's offer with a few media sections is under 10 KB.
+const MAX_OFFER_BYTES: usize = 64 * 1024;
 
 /// Answers offers and runs one session at a time.
 pub struct Sender {
@@ -188,12 +192,15 @@ impl Sender {
                 length = value.trim().parse().unwrap_or(0);
             }
         }
-        let mut body = vec![0; length];
-        reader.read_exact(&mut body)?;
         let mut stream = stream;
         if !request_line.starts_with("POST /offer ") {
             return respond(&mut stream, "404 Not Found", "text/plain", "not found\n");
         }
+        if length > MAX_OFFER_BYTES {
+            return respond(&mut stream, "413 Content Too Large", "text/plain", "offer too large\n");
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body)?;
         match self.answer(&String::from_utf8_lossy(&body)) {
             Ok(answer) => respond(&mut stream, "201 Created", "application/sdp", &answer),
             Err(e) => respond(&mut stream, "400 Bad Request", "text/plain", &format!("{e}\n")),

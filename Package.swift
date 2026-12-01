@@ -1,20 +1,20 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.1
 // Run scripts/build-xcframework.sh first: the Rust library is built from source, not shipped.
 
 import PackageDescription
 
 let package = Package(
-    name: "RorkStreamKit",
+    name: "RorkStream",
     platforms: [.iOS(.v17)],
     products: [
-        .library(name: "RorkStreamKit", targets: ["RorkStreamKit"]),
+        .library(name: "RorkStream", targets: ["RorkStream"]),
     ],
     targets: [
         .binaryTarget(name: "RorkStreamFFI", path: "build/RorkStreamFFI.xcframework"),
         .target(
-            name: "RorkStreamKit",
+            name: "RorkStream",
             dependencies: ["RorkStreamFFI"],
-            path: "swift/Sources/RorkStreamKit",
+            path: "swift/Sources/RorkStream",
             linkerSettings: [
                 .linkedFramework("Security"),
                 .linkedFramework("VideoToolbox"),
