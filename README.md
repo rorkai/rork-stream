@@ -13,6 +13,8 @@ offer to the sender and brings back the answer by whatever means the sender spea
 |---|---|
 | `crates/rork-stream` | The client library, as a Rust API and a C ABI (`include/rork_stream.h`) |
 | `crates/loopback-sender` | A stand-in sender for tests: an ICE-lite peer that loops an H.264 file and echoes data channel messages |
+| `Package.swift`, `swift/` | `RorkStreamKit`, the Swift package: the session, a VideoToolbox decoder and a display view |
+| `scripts/build-xcframework.sh` | Builds the library from source into `build/RorkStreamFFI.xcframework` |
 
 ## Crypto backend
 
@@ -42,6 +44,33 @@ session.send(input, b"hello", true)?;
 After a gap in the RTP sequence, the session holds frames back until the next key frame and
 sends a picture loss indication (RFC 4585) at most every 300 ms. So every access unit it hands
 over decodes.
+
+## Use from Swift
+
+Build the library first. No binary is checked in.
+
+```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+scripts/build-xcframework.sh
+```
+
+Then add the package by path and use it like this:
+
+```swift
+let session = StreamSession()
+try session.addVideo()
+let input = try session.addChannel(label: "input", ordered: false, maxRetransmits: 0)
+let answer = try await yourSignaling(try session.createOffer())
+try session.applyAnswer(answer)
+try session.start(delegate: receiver)
+```
+
+The delegate is called on the session's thread. Hand each `AccessUnit` to `H264Decoder`, which
+decodes it with a `VTDecompressionSession` and returns a sample buffer marked for immediate
+display. Enqueue that buffer on a `StreamVideoView`, which is backed by an
+`AVSampleBufferDisplayLayer`.
+
+The package needs iOS 17 and runs on devices and Apple silicon simulators.
 
 ## Test
 

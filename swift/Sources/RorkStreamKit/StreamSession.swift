@@ -1,0 +1,289 @@
+import Foundation
+import RorkStreamFFI
+
+/// A receive-only WebRTC session that offers, applies the answer and receives H.264 video and
+/// data channel messages.
+///
+/// Add the media sections and data channels in the order the remote side expects, create the
+/// offer, send it over your own signaling, apply the answer and start. The delegate is called on
+/// the session's own thread.
+public final class StreamSession: @unchecked Sendable {
+    /// Which local addresses the session gathers host candidates on.
+    public enum Interfaces: Sendable {
+        /// Every non-loopback, non-link-local address.
+        case all
+        /// Only 127.0.0.1, for a sender on the same machine or the simulator's host.
+        case loopback
+    }
+
+    /// Where the session is in its life.
+    public enum State: Int32, Sendable {
+        /// ICE is sending connectivity checks.
+        case checking = 1
+        /// A candidate pair works and DTLS is under way.
+        case iceConnected = 2
+        /// DTLS is done, so media and data channels flow.
+        case connected = 3
+        /// The selected pair stopped answering. ICE keeps checking and may recover.
+        case disconnected = 4
+        /// The session ended.
+        case closed = 5
+    }
+
+    /// A data channel, identified by the order it was added in.
+    public struct Channel: Hashable, Sendable {
+        /// The channel's index among the session's channels.
+        public let index: Int32
+    }
+
+    /// An error from the library, with its message.
+    public struct Failure: Error, CustomStringConvertible, Sendable {
+        /// The library's negative error code.
+        public let code: Int32
+        /// What went wrong.
+        public let description: String
+    }
+
+    private let handle: OpaquePointer
+    private var callbackBox: Unmanaged<CallbackBox>?
+    private let lock = NSLock()
+
+    /// Creates a session that has not offered anything yet.
+    ///
+    /// - Parameter interfaces: The local addresses to gather host candidates on.
+    public init(interfaces: Interfaces = .all) {
+        let value = interfaces == .loopback ? RORK_STREAM_INTERFACES_LOOPBACK : RORK_STREAM_INTERFACES_ALL
+        handle = rork_stream_session_new(Int32(value))
+    }
+
+    deinit {
+        stop()
+        rork_stream_session_free(handle)
+    }
+
+    /// Adds a TURN or STUN server, as from an `RTCIceServer` entry.
+    ///
+    /// - Parameters:
+    ///   - url: A `turn:`, `turns:` or `stun:` URL.
+    ///   - username: The credential's user name, if the server needs one.
+    ///   - credential: The credential's password, if the server needs one.
+    /// - Throws: ``Failure`` when the library refuses the server.
+    public func addICEServer(url: String, username: String? = nil, credential: String? = nil) throws {
+        try check(rork_stream_session_add_ice_server(handle, url, username, credential))
+    }
+
+    /// Adds the receive-only H.264 video section.
+    ///
+    /// - Throws: ``Failure`` after the offer or when the session already has video.
+    public func addVideo() throws {
+        try check(rork_stream_session_add_video(handle))
+    }
+
+    /// Adds a receive-only Opus audio section, whose packets are not passed on.
+    ///
+    /// - Throws: ``Failure`` after the offer.
+    public func addAudio() throws {
+        try check(rork_stream_session_add_audio(handle))
+    }
+
+    /// Adds a data channel.
+    ///
+    /// - Parameters:
+    ///   - label: The channel's label, as the remote side knows it.
+    ///   - ordered: Whether messages arrive in the order they were sent.
+    ///   - maxRetransmits: How often a message is resent before it is dropped, or nil for a
+    ///     reliable channel.
+    /// - Returns: The channel, to send on and to match in delegate calls.
+    /// - Throws: ``Failure`` after the offer.
+    public func addChannel(label: String, ordered: Bool = true, maxRetransmits: UInt16? = nil) throws -> Channel {
+        let index = rork_stream_session_add_channel(handle, label, ordered, maxRetransmits.map(Int32.init) ?? -1)
+        try check(index)
+        return Channel(index: index)
+    }
+
+    /// Binds the sockets and returns the complete offer, host candidates included.
+    ///
+    /// - Returns: The SDP offer.
+    /// - Throws: ``Failure`` when no local address works or the session already offered.
+    public func createOffer() throws -> String {
+        guard let pointer = rork_stream_session_create_offer(handle) else {
+            throw failure(RORK_STREAM_ERR_STATE)
+        }
+        defer { rork_stream_string_free(pointer) }
+        return String(cString: pointer)
+    }
+
+    /// Applies the remote side's answer.
+    ///
+    /// - Parameter sdp: The SDP answer.
+    /// - Throws: ``Failure`` when the answer does not parse or does not fit the offer.
+    public func applyAnswer(_ sdp: String) throws {
+        try check(rork_stream_session_apply_answer(handle, sdp))
+    }
+
+    /// Starts the session. The delegate is held strongly until the session stops.
+    ///
+    /// - Parameter delegate: The receiver of state changes, video and channel messages.
+    /// - Throws: ``Failure`` before an answer or when the session already started.
+    public func start(delegate: any StreamSessionDelegate) throws {
+        let box = Unmanaged.passRetained(CallbackBox(session: self, delegate: delegate))
+        var callbacks = RorkStreamCallbacks()
+        callbacks.context = box.toOpaque()
+        callbacks.on_state = { context, state in
+            let box = Unmanaged<CallbackBox>.fromOpaque(context!).takeUnretainedValue()
+            guard let session = box.session, let state = State(rawValue: state) else { return }
+            box.delegate.session(session, didChange: state)
+        }
+        callbacks.on_video = { context, data, length, rtpTime, keyframe in
+            let box = Unmanaged<CallbackBox>.fromOpaque(context!).takeUnretainedValue()
+            guard let session = box.session, let data else { return }
+            let unit = AccessUnit(annexB: Data(bytes: data, count: length), rtpTime: rtpTime, isKeyframe: keyframe)
+            box.delegate.session(session, didReceive: unit)
+        }
+        callbacks.on_channel_open = { context, channel in
+            let box = Unmanaged<CallbackBox>.fromOpaque(context!).takeUnretainedValue()
+            guard let session = box.session else { return }
+            box.delegate.session(session, didOpen: Channel(index: channel))
+        }
+        callbacks.on_channel_close = { context, channel in
+            let box = Unmanaged<CallbackBox>.fromOpaque(context!).takeUnretainedValue()
+            guard let session = box.session else { return }
+            box.delegate.session(session, didClose: Channel(index: channel))
+        }
+        callbacks.on_channel_data = { context, channel, data, length, binary in
+            let box = Unmanaged<CallbackBox>.fromOpaque(context!).takeUnretainedValue()
+            guard let session = box.session else { return }
+            let bytes = data.map { Data(bytes: $0, count: length) } ?? Data()
+            box.delegate.session(session, didReceive: bytes, on: Channel(index: channel), binary: binary)
+        }
+        let result = rork_stream_session_start(handle, callbacks)
+        guard result == RORK_STREAM_OK else {
+            box.release()
+            throw failure(result)
+        }
+        lock.withLock { callbackBox = box }
+    }
+
+    /// Queues a message on a data channel. A message that finds the channel closed or its
+    /// buffer full is dropped.
+    ///
+    /// - Parameters:
+    ///   - data: The message.
+    ///   - channel: The channel to send on.
+    ///   - binary: Whether to send it as binary rather than text.
+    /// - Throws: ``Failure`` when the session is not running.
+    public func send(_ data: Data, on channel: Channel, binary: Bool = true) throws {
+        let result = data.withUnsafeBytes { buffer in
+            rork_stream_session_send(
+                handle,
+                channel.index,
+                buffer.bindMemory(to: UInt8.self).baseAddress,
+                buffer.count,
+                binary,
+            )
+        }
+        try check(result)
+    }
+
+    /// Asks the sender for a key frame with a picture loss indication.
+    ///
+    /// - Throws: ``Failure`` when the session is not running.
+    public func requestKeyframe() throws {
+        try check(rork_stream_session_request_keyframe(handle))
+    }
+
+    /// Ends the session and waits for its thread. The delegate gets ``State/closed`` first.
+    /// Never call it from a delegate method.
+    public func stop() {
+        rork_stream_session_stop(handle)
+        let box = lock.withLock {
+            defer { callbackBox = nil }
+            return callbackBox
+        }
+        box?.release()
+    }
+
+    private func check(_ result: Int32) throws {
+        if result < 0 {
+            throw failure(result)
+        }
+    }
+
+    private func failure(_ code: Int32) -> Failure {
+        let message = rork_stream_session_last_error(handle).map { String(cString: $0) } ?? ""
+        return Failure(code: code, description: message)
+    }
+}
+
+/// One H.264 access unit as it arrived.
+public struct AccessUnit: Sendable {
+    /// The NAL units, each after a four-byte start code.
+    public let annexB: Data
+    /// The RTP timestamp on the 90 kHz clock, extended so it never wraps.
+    public let rtpTime: UInt64
+    /// Whether the access unit holds an IDR picture.
+    public let isKeyframe: Bool
+
+    /// Creates an access unit, as for feeding ``H264Decoder`` from another source.
+    ///
+    /// - Parameters:
+    ///   - annexB: The NAL units, each after a start code.
+    ///   - rtpTime: The timestamp on the 90 kHz clock.
+    ///   - isKeyframe: Whether it holds an IDR picture.
+    public init(annexB: Data, rtpTime: UInt64, isKeyframe: Bool) {
+        self.annexB = annexB
+        self.rtpTime = rtpTime
+        self.isKeyframe = isKeyframe
+    }
+}
+
+/// Receives what a running ``StreamSession`` produces, on the session's thread.
+public protocol StreamSessionDelegate: AnyObject, Sendable {
+    /// The session moved to a new state.
+    ///
+    /// - Parameters:
+    ///   - session: The session.
+    ///   - state: Its new state.
+    func session(_ session: StreamSession, didChange state: StreamSession.State)
+
+    /// A complete access unit arrived. After a gap the session withholds frames until the next
+    /// key frame, so each one decodes.
+    ///
+    /// - Parameters:
+    ///   - session: The session.
+    ///   - accessUnit: The access unit.
+    func session(_ session: StreamSession, didReceive accessUnit: AccessUnit)
+
+    /// A data channel opened.
+    ///
+    /// - Parameters:
+    ///   - session: The session.
+    ///   - channel: The channel.
+    func session(_ session: StreamSession, didOpen channel: StreamSession.Channel)
+
+    /// A data channel closed.
+    ///
+    /// - Parameters:
+    ///   - session: The session.
+    ///   - channel: The channel.
+    func session(_ session: StreamSession, didClose channel: StreamSession.Channel)
+
+    /// A message arrived on a data channel.
+    ///
+    /// - Parameters:
+    ///   - session: The session.
+    ///   - data: The message.
+    ///   - channel: The channel it came on.
+    ///   - binary: Whether it was sent as binary rather than text.
+    func session(_ session: StreamSession, didReceive data: Data, on channel: StreamSession.Channel, binary: Bool)
+}
+
+private final class CallbackBox {
+    weak var session: StreamSession?
+    let delegate: any StreamSessionDelegate
+
+    init(session: StreamSession, delegate: any StreamSessionDelegate) {
+        self.session = session
+        self.delegate = delegate
+    }
+}
