@@ -27,6 +27,10 @@ fn main() -> std::io::Result<()> {
             path => file = Some(path.to_owned()),
         }
     }
+    if fps == 0 {
+        eprintln!("--fps must be at least 1");
+        std::process::exit(2);
+    }
     let video = match file {
         Some(path) => Video::from_annex_b(&std::fs::read(&path)?, fps)?,
         None => Video::synthetic(300, 60, 20_000, fps),

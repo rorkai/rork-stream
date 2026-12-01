@@ -38,8 +38,10 @@ let offer = session.create_offer()?;
 let answer = your_signaling(offer)?;
 session.apply_answer(&answer)?;
 session.start(Box::new(handler))?;
-session.send(input, b"hello", true)?;
 ```
+
+`start` returns before ICE, DTLS and SCTP are up. Send on a channel once the handler's
+`channel_open` has reported it, because a message sent earlier is dropped.
 
 After a gap in the RTP sequence, the session holds frames back until the next key frame and
 sends a picture loss indication (RFC 4585) at most every 300 ms. So every access unit it hands
