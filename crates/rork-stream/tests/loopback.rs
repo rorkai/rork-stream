@@ -1,0 +1,93 @@
+//! Runs the client against the stand-in sender over the loopback interface.
+
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use loopback_sender::{Sender, Video};
+use rork_stream::{Config, Handler, Interfaces, Session, State, VideoFrame};
+
+enum Seen {
+    State(State),
+    Frame { index: u8, keyframe: bool, len: usize },
+    Open(usize),
+    Data(usize, Vec<u8>),
+}
+
+struct Collect(mpsc::Sender<Seen>);
+
+impl Handler for Collect {
+    fn state(&mut self, state: State) {
+        let _ = self.0.send(Seen::State(state));
+    }
+    fn video(&mut self, frame: VideoFrame<'_>) {
+        let _ = self.0.send(Seen::Frame {
+            index: frame.data[5],
+            keyframe: frame.keyframe,
+            len: frame.data.len(),
+        });
+    }
+    fn channel_open(&mut self, index: usize) {
+        let _ = self.0.send(Seen::Open(index));
+    }
+    fn channel_close(&mut self, _: usize) {}
+    fn channel_data(&mut self, index: usize, data: &[u8], _: bool) {
+        let _ = self.0.send(Seen::Data(index, data.to_vec()));
+    }
+}
+
+#[test]
+fn receives_video_and_echoes_input() {
+    let frame_size = 30_000;
+    let sender = Sender::new(Video::synthetic(120, 30, frame_size, 60), [127, 0, 0, 1].into());
+    let session = Session::new(Config {
+        interfaces: Interfaces::Loopback,
+    });
+    session.add_video().unwrap();
+    session.add_audio().unwrap();
+    let events = session.add_channel("events", true, None).unwrap();
+    let input = session.add_channel("input", false, Some(0)).unwrap();
+
+    let started = Instant::now();
+    let offer = session.create_offer().unwrap();
+    let answer = sender.answer(&offer).unwrap();
+    session.apply_answer(&answer).unwrap();
+    let (tx, rx) = mpsc::channel();
+    session.start(Box::new(Collect(tx))).unwrap();
+
+    let deadline = started + Duration::from_secs(10);
+    let mut connected = false;
+    let mut first_frame = None;
+    let mut frames = Vec::new();
+    let mut echoed = false;
+    let message = b"\x00\x00\x00\x01\x00\x00\x00\x02touch".to_vec();
+    while Instant::now() < deadline && !(frames.len() >= 30 && echoed) {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Seen::State(State::Connected)) => connected = true,
+            Ok(Seen::State(_)) => {}
+            Ok(Seen::Frame { index, keyframe, len }) => {
+                first_frame.get_or_insert_with(|| started.elapsed());
+                assert_eq!(len, frame_size + 6, "frame {index} arrived whole");
+                frames.push((index, keyframe));
+            }
+            Ok(Seen::Open(index)) if index == input => session.send(input, &message, true).unwrap(),
+            Ok(Seen::Open(_)) => {}
+            Ok(Seen::Data(index, data)) => {
+                assert_eq!(index, input);
+                assert_eq!(data, message);
+                echoed = true;
+            }
+            Err(_) => {}
+        }
+    }
+    session.stop();
+
+    assert!(connected, "DTLS connected");
+    assert!(frames.len() >= 30, "got {} frames", frames.len());
+    assert!(frames[0].1, "the first frame is a key frame");
+    for pair in frames.windows(2) {
+        assert_eq!(pair[1].0, pair[0].0.wrapping_add(1), "frames arrive in order");
+    }
+    assert!(echoed, "the input message came back");
+    let _ = events;
+    eprintln!("first frame after {:?}", first_frame.unwrap());
+}

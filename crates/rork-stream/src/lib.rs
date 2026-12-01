@@ -1,0 +1,13 @@
+//! A receive-only WebRTC client built on [str0m](https://github.com/algesten/str0m).
+//!
+//! The client offers one H.264 video section, an optional audio section and any number of SCTP
+//! data channels, runs full ICE as the controlling agent over UDP, and hands complete access
+//! units to the caller. Signaling stays with the caller. [`ffi`] exposes the same API to C and
+//! Swift.
+
+pub mod ffi;
+mod net;
+mod session;
+
+pub use net::Interfaces;
+pub use session::{Config, Error, Handler, IceServer, Session, State, VideoFrame};

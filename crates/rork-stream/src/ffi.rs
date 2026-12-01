@@ -1,0 +1,361 @@
+//! The C ABI, declared in `include/rork_stream.h`.
+//!
+//! Every function takes the session pointer that `rork_stream_session_new` returned. Functions
+//! that can fail return `RORK_STREAM_OK` (0) or a negative code, and the session keeps the last
+//! error's text for `rork_stream_session_last_error`.
+
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::ptr;
+use std::slice;
+use std::sync::Mutex;
+
+use crate::{Config, Error, Handler, IceServer, Interfaces, Session, State, VideoFrame};
+
+/// The call succeeded.
+pub const RORK_STREAM_OK: i32 = 0;
+/// The call does not fit the session's current step.
+pub const RORK_STREAM_ERR_STATE: i32 = -1;
+/// The SDP did not parse or did not match.
+pub const RORK_STREAM_ERR_SDP: i32 = -2;
+/// A socket failed.
+pub const RORK_STREAM_ERR_IO: i32 = -3;
+/// No local address was usable.
+pub const RORK_STREAM_ERR_NO_ADDRESS: i32 = -4;
+/// The data channel index is unknown.
+pub const RORK_STREAM_ERR_NO_CHANNEL: i32 = -5;
+/// An argument was null or not UTF-8.
+pub const RORK_STREAM_ERR_ARGUMENT: i32 = -6;
+
+/// Gather host candidates on every non-loopback interface.
+pub const RORK_STREAM_INTERFACES_ALL: i32 = 0;
+/// Gather a host candidate on 127.0.0.1 only.
+pub const RORK_STREAM_INTERFACES_LOOPBACK: i32 = 1;
+
+/// The callbacks a running session makes, all on the session's own thread.
+///
+/// Pointers passed to a callback are valid only during that call.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RorkStreamCallbacks {
+    /// Passed back as the first argument of every callback.
+    pub context: *mut c_void,
+    /// The session moved to a `RORK_STREAM_STATE_*` state.
+    pub on_state: Option<extern "C" fn(context: *mut c_void, state: i32)>,
+    /// A complete H.264 access unit in Annex B form arrived.
+    pub on_video:
+        Option<extern "C" fn(context: *mut c_void, data: *const u8, len: usize, rtp_time: u64, keyframe: bool)>,
+    /// The data channel at `channel` opened.
+    pub on_channel_open: Option<extern "C" fn(context: *mut c_void, channel: i32)>,
+    /// The data channel at `channel` closed.
+    pub on_channel_close: Option<extern "C" fn(context: *mut c_void, channel: i32)>,
+    /// A message arrived on the data channel at `channel`.
+    pub on_channel_data:
+        Option<extern "C" fn(context: *mut c_void, channel: i32, data: *const u8, len: usize, binary: bool)>,
+}
+
+struct CallbackHandler(RorkStreamCallbacks);
+
+// The header makes the caller promise that `context` may be used from the session's thread.
+unsafe impl Send for CallbackHandler {}
+
+impl Handler for CallbackHandler {
+    fn state(&mut self, state: State) {
+        if let Some(f) = self.0.on_state {
+            f(self.0.context, state as i32);
+        }
+    }
+
+    fn video(&mut self, frame: VideoFrame<'_>) {
+        if let Some(f) = self.0.on_video {
+            f(
+                self.0.context,
+                frame.data.as_ptr(),
+                frame.data.len(),
+                frame.rtp_time,
+                frame.keyframe,
+            );
+        }
+    }
+
+    fn channel_open(&mut self, index: usize) {
+        if let Some(f) = self.0.on_channel_open {
+            f(self.0.context, index as i32);
+        }
+    }
+
+    fn channel_close(&mut self, index: usize) {
+        if let Some(f) = self.0.on_channel_close {
+            f(self.0.context, index as i32);
+        }
+    }
+
+    fn channel_data(&mut self, index: usize, data: &[u8], binary: bool) {
+        if let Some(f) = self.0.on_channel_data {
+            f(self.0.context, index as i32, data.as_ptr(), data.len(), binary);
+        }
+    }
+}
+
+/// A session and the text of its last error.
+pub struct RorkStreamSession {
+    session: Session,
+    last_error: Mutex<CString>,
+}
+
+impl RorkStreamSession {
+    fn result(&self, result: Result<(), Error>) -> i32 {
+        match result {
+            Ok(()) => RORK_STREAM_OK,
+            Err(e) => self.fail(e),
+        }
+    }
+
+    fn fail(&self, error: Error) -> i32 {
+        let code = match error {
+            Error::State(_) => RORK_STREAM_ERR_STATE,
+            Error::Sdp(_) => RORK_STREAM_ERR_SDP,
+            Error::Io(_) => RORK_STREAM_ERR_IO,
+            Error::NoAddress => RORK_STREAM_ERR_NO_ADDRESS,
+            Error::NoChannel => RORK_STREAM_ERR_NO_CHANNEL,
+        };
+        let text = CString::new(error.to_string().replace('\0', " ")).unwrap_or_default();
+        *self.last_error.lock().unwrap() = text;
+        code
+    }
+}
+
+unsafe fn session<'a>(ptr: *const RorkStreamSession) -> Option<&'a RorkStreamSession> {
+    unsafe { ptr.as_ref() }
+}
+
+unsafe fn text<'a>(ptr: *const c_char) -> Option<&'a str> {
+    if ptr.is_null() {
+        return None;
+    }
+    unsafe { CStr::from_ptr(ptr) }.to_str().ok()
+}
+
+/// Creates a session. `interfaces` is a `RORK_STREAM_INTERFACES_*` value.
+#[unsafe(no_mangle)]
+pub extern "C" fn rork_stream_session_new(interfaces: i32) -> *mut RorkStreamSession {
+    let interfaces = if interfaces == RORK_STREAM_INTERFACES_LOOPBACK {
+        Interfaces::Loopback
+    } else {
+        Interfaces::All
+    };
+    Box::into_raw(Box::new(RorkStreamSession {
+        session: Session::new(Config { interfaces }),
+        last_error: Mutex::new(CString::default()),
+    }))
+}
+
+/// Stops the session if it runs and frees it.
+///
+/// # Safety
+/// `session` comes from `rork_stream_session_new` and is not used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rork_stream_session_free(session: *mut RorkStreamSession) {
+    if !session.is_null() {
+        drop(unsafe { Box::from_raw(session) });
+    }
+}
+
+/// The text of the session's last error, valid until the next call on the session.
+///
+/// # Safety
+/// `session` is a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rork_stream_session_last_error(session: *const RorkStreamSession) -> *const c_char {
+    match unsafe { self::session(session) } {
+        Some(s) => s.last_error.lock().unwrap().as_ptr(),
+        None => ptr::null(),
+    }
+}
+
+/// Adds a TURN or STUN server. `username` and `credential` may be null.
+///
+/// # Safety
+/// `session` is a live session and the strings are null or NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rork_stream_session_add_ice_server(
+    session: *const RorkStreamSession,
+    url: *const c_char,
+    username: *const c_char,
+    credential: *const c_char,
+) -> i32 {
+    let Some(s) = (unsafe { self::session(session) }) else {
+        return RORK_STREAM_ERR_ARGUMENT;
+    };
+    let Some(url) = (unsafe { text(url) }) else {
+        return RORK_STREAM_ERR_ARGUMENT;
+    };
+    s.session.add_ice_server(IceServer {
+        url: url.to_owned(),
+        username: unsafe { text(username) }.map(str::to_owned),
+        credential: unsafe { text(credential) }.map(str::to_owned),
+    });
+    RORK_STREAM_OK
+}
+
+/// Adds the receive-only H.264 video section.
+///
+/// # Safety
+/// `session` is a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rork_stream_session_add_video(session: *const RorkStreamSession) -> i32 {
+    let Some(s) = (unsafe { self::session(session) }) else {
+        return RORK_STREAM_ERR_ARGUMENT;
+    };
+    s.result(s.session.add_video())
+}
+
+/// Adds a receive-only Opus audio section.
+///
+/// # Safety
+/// `session` is a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rork_stream_session_add_audio(session: *const RorkStreamSession) -> i32 {
+    let Some(s) = (unsafe { self::session(session) }) else {
+        return RORK_STREAM_ERR_ARGUMENT;
+    };
+    s.result(s.session.add_audio())
+}
+
+/// Adds a data channel and returns its index, or a negative error. A negative
+/// `max_retransmits` makes the channel reliable.
+///
+/// # Safety
+/// `session` is a live session and `label` is NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rork_stream_session_add_channel(
+    session: *const RorkStreamSession,
+    label: *const c_char,
+    ordered: bool,
+    max_retransmits: i32,
+) -> i32 {
+    let Some(s) = (unsafe { self::session(session) }) else {
+        return RORK_STREAM_ERR_ARGUMENT;
+    };
+    let Some(label) = (unsafe { text(label) }) else {
+        return RORK_STREAM_ERR_ARGUMENT;
+    };
+    let retransmits = u16::try_from(max_retransmits).ok();
+    match s.session.add_channel(label, ordered, retransmits) {
+        Ok(index) => index as i32,
+        Err(e) => s.fail(e),
+    }
+}
+
+/// Creates the offer. The caller owns the returned string and frees it with
+/// `rork_stream_string_free`. Returns null on failure.
+///
+/// # Safety
+/// `session` is a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rork_stream_session_create_offer(session: *const RorkStreamSession) -> *mut c_char {
+    let Some(s) = (unsafe { self::session(session) }) else {
+        return ptr::null_mut();
+    };
+    match s.session.create_offer() {
+        Ok(sdp) => CString::new(sdp).map(CString::into_raw).unwrap_or(ptr::null_mut()),
+        Err(e) => {
+            s.fail(e);
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Applies the remote answer.
+///
+/// # Safety
+/// `session` is a live session and `sdp` is NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rork_stream_session_apply_answer(
+    session: *const RorkStreamSession,
+    sdp: *const c_char,
+) -> i32 {
+    let Some(s) = (unsafe { self::session(session) }) else {
+        return RORK_STREAM_ERR_ARGUMENT;
+    };
+    let Some(sdp) = (unsafe { text(sdp) }) else {
+        return RORK_STREAM_ERR_ARGUMENT;
+    };
+    s.result(s.session.apply_answer(sdp))
+}
+
+/// Starts the session's thread, which makes the callbacks until the session stops.
+///
+/// # Safety
+/// `session` is a live session, and the callbacks and their context stay valid and callable
+/// from another thread until `rork_stream_session_stop` or `rork_stream_session_free` returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rork_stream_session_start(
+    session: *const RorkStreamSession,
+    callbacks: RorkStreamCallbacks,
+) -> i32 {
+    let Some(s) = (unsafe { self::session(session) }) else {
+        return RORK_STREAM_ERR_ARGUMENT;
+    };
+    s.result(s.session.start(Box::new(CallbackHandler(callbacks))))
+}
+
+/// Queues a message on the data channel at `channel`.
+///
+/// # Safety
+/// `session` is a live session and `data` points to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rork_stream_session_send(
+    session: *const RorkStreamSession,
+    channel: i32,
+    data: *const u8,
+    len: usize,
+    binary: bool,
+) -> i32 {
+    let Some(s) = (unsafe { self::session(session) }) else {
+        return RORK_STREAM_ERR_ARGUMENT;
+    };
+    let Ok(index) = usize::try_from(channel) else {
+        return RORK_STREAM_ERR_NO_CHANNEL;
+    };
+    let bytes = match (len, data.is_null()) {
+        (0, _) => &[][..],
+        (_, true) => return RORK_STREAM_ERR_ARGUMENT,
+        (_, false) => unsafe { slice::from_raw_parts(data, len) },
+    };
+    s.result(s.session.send(index, bytes, binary))
+}
+
+/// Asks the sender for a key frame.
+///
+/// # Safety
+/// `session` is a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rork_stream_session_request_keyframe(session: *const RorkStreamSession) -> i32 {
+    let Some(s) = (unsafe { self::session(session) }) else {
+        return RORK_STREAM_ERR_ARGUMENT;
+    };
+    s.result(s.session.request_keyframe())
+}
+
+/// Stops the session and waits for its thread, which makes its last callback before this
+/// returns. Never call it from a callback.
+///
+/// # Safety
+/// `session` is a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rork_stream_session_stop(session: *const RorkStreamSession) {
+    if let Some(s) = unsafe { self::session(session) } {
+        s.session.stop();
+    }
+}
+
+/// Frees a string that the library returned.
+///
+/// # Safety
+/// `string` comes from this library and is not used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rork_stream_string_free(string: *mut c_char) {
+    if !string.is_null() {
+        drop(unsafe { CString::from_raw(string) });
+    }
+}

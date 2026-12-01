@@ -1,0 +1,69 @@
+// A receive-only WebRTC client. See crates/rork-stream/src/ffi.rs for each function's contract.
+
+#ifndef RORK_STREAM_H
+#define RORK_STREAM_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define RORK_STREAM_OK 0
+#define RORK_STREAM_ERR_STATE (-1)
+#define RORK_STREAM_ERR_SDP (-2)
+#define RORK_STREAM_ERR_IO (-3)
+#define RORK_STREAM_ERR_NO_ADDRESS (-4)
+#define RORK_STREAM_ERR_NO_CHANNEL (-5)
+#define RORK_STREAM_ERR_ARGUMENT (-6)
+
+#define RORK_STREAM_INTERFACES_ALL 0
+#define RORK_STREAM_INTERFACES_LOOPBACK 1
+
+#define RORK_STREAM_STATE_CHECKING 1
+#define RORK_STREAM_STATE_ICE_CONNECTED 2
+#define RORK_STREAM_STATE_CONNECTED 3
+#define RORK_STREAM_STATE_DISCONNECTED 4
+#define RORK_STREAM_STATE_CLOSED 5
+
+typedef struct RorkStreamSession RorkStreamSession;
+
+// The callbacks run on the session's own thread. Pointers they get are valid only during the call.
+typedef struct RorkStreamCallbacks {
+    void *context;
+    void (*on_state)(void *context, int32_t state);
+    void (*on_video)(void *context, const uint8_t *data, size_t len, uint64_t rtp_time, bool keyframe);
+    void (*on_channel_open)(void *context, int32_t channel);
+    void (*on_channel_close)(void *context, int32_t channel);
+    void (*on_channel_data)(void *context, int32_t channel, const uint8_t *data, size_t len, bool binary);
+} RorkStreamCallbacks;
+
+RorkStreamSession *rork_stream_session_new(int32_t interfaces);
+void rork_stream_session_free(RorkStreamSession *session);
+const char *rork_stream_session_last_error(const RorkStreamSession *session);
+
+int32_t rork_stream_session_add_ice_server(const RorkStreamSession *session, const char *url,
+                                           const char *username, const char *credential);
+int32_t rork_stream_session_add_video(const RorkStreamSession *session);
+int32_t rork_stream_session_add_audio(const RorkStreamSession *session);
+int32_t rork_stream_session_add_channel(const RorkStreamSession *session, const char *label, bool ordered,
+                                        int32_t max_retransmits);
+
+char *rork_stream_session_create_offer(const RorkStreamSession *session);
+int32_t rork_stream_session_apply_answer(const RorkStreamSession *session, const char *sdp);
+
+int32_t rork_stream_session_start(const RorkStreamSession *session, RorkStreamCallbacks callbacks);
+int32_t rork_stream_session_send(const RorkStreamSession *session, int32_t channel, const uint8_t *data,
+                                 size_t len, bool binary);
+int32_t rork_stream_session_request_keyframe(const RorkStreamSession *session);
+void rork_stream_session_stop(const RorkStreamSession *session);
+
+void rork_stream_string_free(char *string);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
