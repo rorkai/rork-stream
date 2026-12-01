@@ -89,18 +89,25 @@ message comes back.
 
 ## Demo
 
+Build the library and a test video, then start the dev server and leave it running:
+
 ```sh
 scripts/build-xcframework.sh
 scripts/make-test-video.sh            # needs ffmpeg with libx264
 cargo run --release -p rork-stream-dev-server -- build/test-638x1386.h264
+```
+
+In a second terminal, generate the demo project and open it:
+
+```sh
 cd demo && xcodegen generate && open RorkStreamDemo.xcodeproj
 ```
 
-Run `RorkStreamDemo` on a simulator and tap Connect. The simulator reaches the dev server on the Mac at
-127.0.0.1. The app posts its offer to `/offer` and shows the video. Each touch goes out on an
-unreliable data channel and comes back as an echo, which gives a round trip time. The launch
-arguments `-connect <URL> -touches YES -report-after <seconds>` run the session unattended
-and print its numbers as one `METRICS` line.
+Run `RorkStreamDemo` on a simulator and tap Connect. The simulator reaches the dev server on the
+Mac at 127.0.0.1. The app posts its offer to `/offer` and shows the video. Each touch goes out on
+an unreliable data channel and comes back as an echo, which gives a round trip time. The launch
+arguments `-connect <URL> -touches YES -report-after <seconds>` run the session unattended and
+print its numbers as one `METRICS` line.
 
 ## Measured
 
@@ -109,20 +116,26 @@ and 2 Mbit/s, and the iOS 26.5 simulator over loopback:
 
 | What | Result |
 |---|---|
-| Added to the executable of a Release arm64 app, stripped | 3.0 MB |
-| Added to that app zipped | 1.5 MB |
-| Connect tap to first frame on screen, Release, 5 cold launches | 64–98 ms |
-| Of which the offer and answer over HTTP | 45–69 ms |
-| Video shown | 30.0–30.2 fps, 1.6–2.2 ms average decode |
-| Demo app CPU over 30 s, as one core's share | 14–17% |
-| Library CPU alone, without decoding, in an 8 s session | 1.6% |
-| Touch echo round trip, 673 of 674 messages | 2 ms p50, 3 ms p95 |
+| Added to the executable of a Release arm64 app, stripped | 3.05 MB |
+| Added to that app zipped | 1.35 MB |
+| Connect tap to the first decoded frame handed to the display layer, 5 cold launches | 65–84 ms |
+| Of which the HTTP request with the offer and answer | 37–53 ms |
+| Frames decoded and handed to the display layer | 30.0 fps, 1.8–1.9 ms average decode |
+| Demo app CPU over 30 s, as one core's share | 15% |
+| Library CPU alone, in a macOS process receiving the same stream for 8 s | 1.5–1.6% |
+| Touch echo round trip, 92 of 92 messages in each run | 1–2 ms p50, 3 ms p95 |
 
-The executable sizes come from `demo/RorkStreamSizeLinked` and `demo/RorkStreamSizeEmpty`, two apps that differ
-only in linking the package. The simulator decodes H.264 in software inside the app, so the demo's
-CPU figure includes decoding, which a device does in hardware. It also includes redrawing the
-numbers on screen 30 times a second. The library's own figure comes from a Rust client that
-received the same stream on macOS, timed with `time`.
+The sizes compare `demo/RorkStreamSizeLinked`, which calls every part of the package so the
+linker keeps all of it, with `demo/RorkStreamSizeEmpty`, which shows only text. Both are built
+with `xcodebuild -configuration Release -destination 'generic/platform=iOS'
+CODE_SIGNING_ALLOWED=NO`, their executables stripped with `strip -x` and their apps zipped with
+`zip -9`.
+
+The demo's CPU figure is the app's CPU time over 30 s of streaming, from `ps`. It includes
+decoding, which the simulator does in software inside the app (`H264SW.videocodec` is mapped
+into its process), and redrawing the numbers on screen 30 times a second. The library's own
+figure is `time` of a Rust process on macOS that ran a session against the dev server with the
+same video, and received 240 frames in 8 s.
 
 ## Not yet supported
 
