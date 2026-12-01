@@ -15,6 +15,7 @@ offer to the sender and brings back the answer by whatever means the sender spea
 | `crates/loopback-sender` | A stand-in sender for tests: an ICE-lite peer that loops an H.264 file and echoes data channel messages |
 | `Package.swift`, `swift/` | `RorkStreamKit`, the Swift package: the session, a VideoToolbox decoder and a display view |
 | `scripts/build-xcframework.sh` | Builds the library from source into `build/RorkStreamFFI.xcframework` |
+| `demo/` | An iOS app that connects to the stand-in sender, shows the video and echoes touches |
 
 ## Crypto backend
 
@@ -81,6 +82,43 @@ cargo test
 `crates/rork-stream/tests/loopback.rs` connects the client to the stand-in sender over
 127.0.0.1. It checks that 30 KB frames arrive whole and in order and that a data channel
 message comes back.
+
+## Demo
+
+```sh
+scripts/build-xcframework.sh
+scripts/make-test-video.sh            # needs ffmpeg with libx264
+cargo run --release -p loopback-sender -- build/test-638x1386.h264
+cd demo && xcodegen generate && open StreamDemo.xcodeproj
+```
+
+Run `StreamDemo` on a simulator and tap Connect. The simulator reaches the sender on the Mac at
+127.0.0.1. The app posts its offer to `/offer` and shows the video. Each touch goes out on an
+unreliable data channel and comes back as an echo, which gives a round trip time. The launch
+arguments `-autoconnect <URL> -autotouch YES -report-after <seconds>` run the session unattended
+and print its numbers as one `METRICS` line.
+
+## Measured
+
+On 2026-12-01, with Xcode 27.2 on an M5 Max, a 638×1386 Constrained Baseline stream at 30 fps
+and 2 Mbit/s, and the iOS 26.5 simulator over loopback:
+
+| What | Result |
+|---|---|
+| Added to the executable of a Release arm64 app, stripped | 3.0 MB |
+| Added to that app zipped | 1.5 MB |
+| Connect tap to first frame on screen, Release, 5 cold launches | 64–98 ms |
+| Of which the offer and answer over HTTP | 45–69 ms |
+| Video shown | 30.0–30.2 fps, 1.6–2.2 ms average decode |
+| Demo app CPU over 30 s, as one core's share | 14–17% |
+| Library CPU alone, without decoding, in an 8 s session | 1.6% |
+| Touch echo round trip, 673 of 674 messages | 2 ms p50, 3 ms p95 |
+
+The executable sizes come from `demo/SizeProbe` and `demo/SizeBaseline`, two apps that differ
+only in linking the package. The simulator decodes H.264 in software inside the app, so the demo's
+CPU figure includes decoding, which a device does in hardware. It also includes redrawing the
+numbers on screen 30 times a second. The library's own figure comes from a Rust client that
+received the same stream on macOS, timed with `time`.
 
 ## Not yet supported
 
