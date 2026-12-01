@@ -15,7 +15,7 @@ offer to the sender and brings back the answer by whatever means the sender spea
 | `crates/rork-stream-dev-server` | A local server for development and tests: an ICE-lite peer that loops an H.264 file and echoes data channel messages |
 | `Package.swift`, `swift/` | `RorkStream`, the Swift package: the session, a VideoToolbox decoder and a display view |
 | `scripts/build-xcframework.sh` | Builds the library from source into `build/RorkStreamFFI.xcframework` |
-| `demo/` | An iOS app that connects to the stand-in sender, shows the video and echoes touches |
+| `demo/` | `RorkStreamDemo`, an iOS app that connects to the dev server, shows the video and measures touch round trips |
 
 ## Crypto backend
 
@@ -92,14 +92,14 @@ message comes back.
 ```sh
 scripts/build-xcframework.sh
 scripts/make-test-video.sh            # needs ffmpeg with libx264
-cargo run --release -p loopback-sender -- build/test-638x1386.h264
-cd demo && xcodegen generate && open StreamDemo.xcodeproj
+cargo run --release -p rork-stream-dev-server -- build/test-638x1386.h264
+cd demo && xcodegen generate && open RorkStreamDemo.xcodeproj
 ```
 
-Run `StreamDemo` on a simulator and tap Connect. The simulator reaches the sender on the Mac at
+Run `RorkStreamDemo` on a simulator and tap Connect. The simulator reaches the dev server on the Mac at
 127.0.0.1. The app posts its offer to `/offer` and shows the video. Each touch goes out on an
 unreliable data channel and comes back as an echo, which gives a round trip time. The launch
-arguments `-autoconnect <URL> -autotouch YES -report-after <seconds>` run the session unattended
+arguments `-connect <URL> -touches YES -report-after <seconds>` run the session unattended
 and print its numbers as one `METRICS` line.
 
 ## Measured
@@ -118,7 +118,7 @@ and 2 Mbit/s, and the iOS 26.5 simulator over loopback:
 | Library CPU alone, without decoding, in an 8 s session | 1.6% |
 | Touch echo round trip, 673 of 674 messages | 2 ms p50, 3 ms p95 |
 
-The executable sizes come from `demo/SizeProbe` and `demo/SizeBaseline`, two apps that differ
+The executable sizes come from `demo/RorkStreamSizeLinked` and `demo/RorkStreamSizeEmpty`, two apps that differ
 only in linking the package. The simulator decodes H.264 in software inside the app, so the demo's
 CPU figure includes decoding, which a device does in hardware. It also includes redrawing the
 numbers on screen 30 times a second. The library's own figure comes from a Rust client that

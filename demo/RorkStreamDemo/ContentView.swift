@@ -1,4 +1,4 @@
-import RorkStreamKit
+import RorkStream
 import SwiftUI
 
 /// The video, the numbers, and a connect button.
@@ -58,13 +58,13 @@ struct ContentView: View {
 
     private func runUnattended() async {
         let arguments = UserDefaults.standard
-        guard let target = arguments.string(forKey: "autoconnect"), let url = URL(string: target) else { return }
+        guard let target = arguments.string(forKey: "connect"), let url = URL(string: target) else { return }
         await model.connect(to: url, loopback: true)
         let reportAfter = arguments.double(forKey: "report-after")
         let deadline = ContinuousClock.now + .seconds(reportAfter > 0 ? reportAfter : 10)
         while ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(100))
-            if arguments.bool(forKey: "autotouch"), model.videoSize != .zero {
+            if arguments.bool(forKey: "touches"), model.videoSize != .zero {
                 model.sendTouch(phase: 2, at: CGPoint(x: model.videoSize.width / 2, y: model.videoSize.height / 2))
             }
         }

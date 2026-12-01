@@ -24,7 +24,7 @@
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>The demo connects to a test sender on your network.</string>
+	<string>The demo connects to a stream server on your network.</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 </dict>

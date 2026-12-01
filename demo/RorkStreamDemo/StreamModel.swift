@@ -1,13 +1,13 @@
 import CoreMedia
 import Foundation
 import Observation
-import RorkStreamKit
+import RorkStream
 
-/// Connects to a sender, shows its video and measures the session.
+/// Connects to a stream server, shows its video and measures the session.
 ///
 /// Signaling is one `POST` of the offer that answers `201` with the SDP answer. Touches go out
 /// on the `input` channel as `seq u32 | sent ms u32 | phase u8 | x u16 | y u16`, all big-endian,
-/// and the sender echoes them, which gives the round trip.
+/// and the server echoes them, which gives the round trip.
 @MainActor
 @Observable
 final class StreamModel {
@@ -41,7 +41,7 @@ final class StreamModel {
     /// Offers, posts the offer to `url`, applies the answer and starts the session.
     ///
     /// - Parameters:
-    ///   - url: The sender's offer endpoint.
+    ///   - url: The server's offer endpoint.
     ///   - loopback: Whether to gather only the loopback address.
     func connect(to url: URL, loopback: Bool) async {
         disconnect()
@@ -65,7 +65,7 @@ final class StreamModel {
             }
             metrics.answerAfter = ContinuousClock.now - started
             try session.applyAnswer(String(decoding: body, as: UTF8.self))
-            let receiver = Receiver(model: self)
+            let receiver = Receiver(model: self, session: session)
             try session.start(delegate: receiver)
             self.receiver = receiver
             self.session = session
@@ -202,11 +202,16 @@ private final class Receiver: StreamSessionDelegate, @unchecked Sendable {
     private let decoder: H264Decoder
 
     @MainActor
-    init(model: StreamModel) {
+    init(model: StreamModel, session: StreamSession) {
         self.model = model
-        decoder = H264Decoder { [weak model] frame in
-            Task { @MainActor in model?.show(frame) }
-        }
+        decoder = H264Decoder(
+            output: { [weak model] frame in
+                Task { @MainActor in model?.show(frame) }
+            },
+            keyframeNeeded: { [weak session] in
+                try? session?.requestKeyframe()
+            },
+        )
     }
 
     func session(_: StreamSession, didChange state: StreamSession.State) {
