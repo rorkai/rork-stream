@@ -31,6 +31,9 @@ extern "C" {
 typedef struct RorkStreamSession RorkStreamSession;
 
 // The callbacks run on the session's own thread. Pointers they get are valid only during the call.
+// rork_stream_session_stop and rork_stream_session_free wait for that thread to make its last
+// callback, except when called from a callback, where they return at once and the last callback
+// follows after it returns.
 typedef struct RorkStreamCallbacks {
     void *context;
     void (*on_state)(void *context, int32_t state);

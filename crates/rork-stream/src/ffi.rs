@@ -149,7 +149,8 @@ pub extern "C" fn rork_stream_session_new(interfaces: i32) -> *mut RorkStreamSes
     }))
 }
 
-/// Stops the session if it runs and frees it.
+/// Stops the session if it runs and frees it. From a callback it does not wait for the session's
+/// thread, as `rork_stream_session_stop` describes.
 ///
 /// # Safety
 /// `session` comes from `rork_stream_session_new` and is not used afterwards.
@@ -222,7 +223,7 @@ pub unsafe extern "C" fn rork_stream_session_add_audio(session: *const RorkStrea
 }
 
 /// Adds a data channel and returns its index, or a negative error. A negative
-/// `max_retransmits` makes the channel reliable.
+/// `max_retransmits` makes the channel reliable, and one above 65535 is refused.
 ///
 /// # Safety
 /// `session` is a live session and `label` is NUL-terminated.
@@ -239,7 +240,13 @@ pub unsafe extern "C" fn rork_stream_session_add_channel(
     let Some(label) = (unsafe { text(label) }) else {
         return RORK_STREAM_ERR_ARGUMENT;
     };
-    let retransmits = u16::try_from(max_retransmits).ok();
+    let retransmits = match max_retransmits {
+        ..0 => None,
+        n => match u16::try_from(n) {
+            Ok(n) => Some(n),
+            Err(_) => return RORK_STREAM_ERR_ARGUMENT,
+        },
+    };
     match s.session.add_channel(label, ordered, retransmits) {
         Ok(index) => index as i32,
         Err(e) => s.fail(e),
@@ -338,7 +345,8 @@ pub unsafe extern "C" fn rork_stream_session_request_keyframe(session: *const Ro
 }
 
 /// Stops the session and waits for its thread, which makes its last callback before this
-/// returns. Never call it from a callback.
+/// returns. Called from a callback, it returns at once, and the thread makes its last callback
+/// after that callback returns, so the context must stay valid until then.
 ///
 /// # Safety
 /// `session` is a live session.
