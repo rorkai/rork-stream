@@ -1,10 +1,10 @@
-//! Runs the client against the stand-in sender over the loopback interface.
+//! Runs the client against the dev server over the loopback interface.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use loopback_sender::{Sender, Video};
 use rork_stream::{Config, Handler, Interfaces, Session, State, VideoFrame};
+use rork_stream_dev_server::{Sender, Video};
 
 enum Seen {
     State(State),
@@ -21,7 +21,7 @@ impl Handler for Collect {
     }
     fn video(&mut self, frame: VideoFrame<'_>) {
         let _ = self.0.send(Seen::Frame {
-            index: frame.data[5],
+            index: frame.data[6],
             keyframe: frame.keyframe,
             len: frame.data.len(),
         });
@@ -66,7 +66,7 @@ fn receives_video_and_echoes_input() {
             Ok(Seen::State(_)) => {}
             Ok(Seen::Frame { index, keyframe, len }) => {
                 first_frame.get_or_insert_with(|| started.elapsed());
-                assert_eq!(len, frame_size + 6, "frame {index} arrived whole");
+                assert_eq!(len, frame_size + 7, "frame {index} arrived whole");
                 frames.push((index, keyframe));
             }
             Ok(Seen::Open(index)) if index == input => session.send(input, &message, true).unwrap(),

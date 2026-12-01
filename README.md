@@ -12,8 +12,8 @@ offer to the sender and brings back the answer by whatever means the sender spea
 | Path | What it is |
 |---|---|
 | `crates/rork-stream` | The client library, as a Rust API and a C ABI (`include/rork_stream.h`) |
-| `crates/loopback-sender` | A stand-in sender for tests: an ICE-lite peer that loops an H.264 file and echoes data channel messages |
-| `Package.swift`, `swift/` | `RorkStreamKit`, the Swift package: the session, a VideoToolbox decoder and a display view |
+| `crates/rork-stream-dev-server` | A local server for development and tests: an ICE-lite peer that loops an H.264 file and echoes data channel messages |
+| `Package.swift`, `swift/` | `RorkStream`, the Swift package: the session, a VideoToolbox decoder and a display view |
 | `scripts/build-xcframework.sh` | Builds the library from source into `build/RorkStreamFFI.xcframework` |
 | `demo/` | An iOS app that connects to the stand-in sender, shows the video and echoes touches |
 
@@ -39,8 +39,10 @@ let offer = session.create_offer()?;
 let answer = your_signaling(offer)?;
 session.apply_answer(&answer)?;
 session.start(Box::new(handler))?;
-session.send(input, b"hello", true)?;
 ```
+
+`start` returns before ICE, DTLS and SCTP are up. Send on a channel once the handler's
+`channel_open` has reported it, because a message sent earlier is dropped.
 
 After a gap in the RTP sequence, the session holds frames back until the next key frame and
 sends a picture loss indication (RFC 4585) at most every 300 ms. So every access unit it hands
@@ -55,7 +57,7 @@ rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 scripts/build-xcframework.sh
 ```
 
-Then add the package by path and use it like this:
+Then add the package by path, add the `RorkStream` product, and use it like this:
 
 ```swift
 let session = StreamSession()
@@ -69,7 +71,9 @@ try session.start(delegate: receiver)
 The delegate is called on the session's thread. Hand each `AccessUnit` to `H264Decoder`, which
 decodes it with a `VTDecompressionSession` and returns a sample buffer marked for immediate
 display. Enqueue that buffer on a `StreamVideoView`, which is backed by an
-`AVSampleBufferDisplayLayer`.
+`AVSampleBufferDisplayLayer`. When decoding falls more than eight frames behind, the decoder
+drops frames up to the next key frame and calls its `keyframeNeeded` closure, which can call
+`requestKeyframe()` on the session.
 
 The package needs iOS 17 and runs on devices and Apple silicon simulators.
 
@@ -79,7 +83,7 @@ The package needs iOS 17 and runs on devices and Apple silicon simulators.
 cargo test
 ```
 
-`crates/rork-stream/tests/loopback.rs` connects the client to the stand-in sender over
+`crates/rork-stream/tests/streaming.rs` connects the client to the dev server over
 127.0.0.1. It checks that 30 KB frames arrive whole and in order and that a data channel
 message comes back.
 

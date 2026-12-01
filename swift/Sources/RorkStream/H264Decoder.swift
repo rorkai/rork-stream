@@ -7,6 +7,13 @@ import VideoToolbox
 /// The decoder takes its parameter sets from the stream and makes a new decompression session
 /// when they change, as after a resolution change. Decoded frames carry the display-immediately
 /// attachment, so a display layer shows each one as soon as it is enqueued.
+///
+/// Frames come out in the order they arrive until the stream shows that it reorders pictures,
+/// with a timestamp below the previous one. From then on VideoToolbox puts them in presentation
+/// order, which holds frames back, so a stream without B-frames never pays for it.
+///
+/// When decoding falls more than ``maxBacklog`` frames behind, the decoder drops frames up to the
+/// next key frame and calls `keyframeNeeded`, so the picture catches up instead of lagging.
 public final class H264Decoder: @unchecked Sendable {
     /// A decoded frame and how long decoding it took.
     public struct Frame: @unchecked Sendable {
@@ -16,18 +23,35 @@ public final class H264Decoder: @unchecked Sendable {
         public let decodeDuration: Duration
     }
 
+    /// How many access units may wait for decoding before the decoder skips to a key frame.
+    public static let maxBacklog = 8
+
     private let output: @Sendable (Frame) -> Void
+    private let keyframeNeeded: @Sendable () -> Void
     private let queue = DispatchQueue(label: "h264-decoder")
+    private let lock = NSLock()
+    private var backlog = 0
+    private var skipping = false
+
     private var session: VTDecompressionSession?
     private var format: CMVideoFormatDescription?
     private var sps = Data()
     private var pps = Data()
+    private var lastRTPTime: UInt64?
+    private var reorders = false
 
     /// Creates a decoder.
     ///
-    /// - Parameter output: Called on the decoder's queue with every decoded frame.
-    public init(output: @escaping @Sendable (Frame) -> Void) {
+    /// - Parameters:
+    ///   - output: Called on the decoder's queue with every decoded frame.
+    ///   - keyframeNeeded: Called when the decoder starts dropping frames until the next key
+    ///     frame, as a cue to ask the sender for one.
+    public init(
+        output: @escaping @Sendable (Frame) -> Void,
+        keyframeNeeded: @escaping @Sendable () -> Void = {},
+    ) {
         self.output = output
+        self.keyframeNeeded = keyframeNeeded
     }
 
     deinit {
@@ -40,7 +64,26 @@ public final class H264Decoder: @unchecked Sendable {
     ///
     /// - Parameter unit: The access unit.
     public func decode(_ unit: AccessUnit) {
-        queue.async { self.decodeOnQueue(unit) }
+        let (accepted, startedSkipping) = lock.withLock {
+            let wasSkipping = skipping
+            if unit.isKeyframe {
+                skipping = false
+            } else if skipping || backlog >= Self.maxBacklog {
+                skipping = true
+            }
+            if !skipping {
+                backlog += 1
+            }
+            return (!skipping, skipping && !wasSkipping)
+        }
+        if startedSkipping {
+            keyframeNeeded()
+        }
+        guard accepted else { return }
+        queue.async {
+            self.decodeOnQueue(unit)
+            self.lock.withLock { self.backlog -= 1 }
+        }
     }
 
     private func decodeOnQueue(_ unit: AccessUnit) {
@@ -58,11 +101,22 @@ public final class H264Decoder: @unchecked Sendable {
                 slices.append(nal)
             }
         }
-        if let newSPS, let newPPS, newSPS != sps || newPPS != pps {
+        var changed = false
+        if let newSPS, newSPS != sps {
             sps = newSPS
+            changed = true
+        }
+        if let newPPS, newPPS != pps {
             pps = newPPS
+            changed = true
+        }
+        if !sps.isEmpty, !pps.isEmpty, changed || (session == nil && unit.isKeyframe) {
             makeSession()
         }
+        if let lastRTPTime, unit.rtpTime < lastRTPTime {
+            reorders = true
+        }
+        lastRTPTime = unit.rtpTime
         guard let session, let format, !slices.isEmpty,
               let sample = sampleBuffer(slices, format: format, rtpTime: unit.rtpTime)
         else {
@@ -73,7 +127,7 @@ public final class H264Decoder: @unchecked Sendable {
         VTDecompressionSessionDecodeFrame(
             session,
             sampleBuffer: sample,
-            flags: [._1xRealTimePlayback],
+            flags: reorders ? [._1xRealTimePlayback, ._EnableTemporalProcessing] : [._1xRealTimePlayback],
             infoFlagsOut: nil,
         ) { status, _, image, presentation, _ in
             guard status == noErr, let image,
@@ -157,7 +211,7 @@ public final class H264Decoder: @unchecked Sendable {
         guard copied == noErr else { return nil }
         var timing = CMSampleTimingInfo(
             duration: .invalid,
-            presentationTimeStamp: CMTime(value: CMTimeValue(rtpTime), timescale: 90000),
+            presentationTimeStamp: CMTime(value: CMTimeValue(clamping: rtpTime), timescale: 90000),
             decodeTimeStamp: .invalid,
         )
         var size = data.count

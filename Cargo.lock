@@ -705,13 +705,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
-name = "loopback-sender"
-version = "0.1.0"
-dependencies = [
- "str0m",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1028,8 +1021,15 @@ name = "rork-stream"
 version = "0.1.0"
 dependencies = [
  "if-addrs",
- "loopback-sender",
  "mio",
+ "rork-stream-dev-server",
+ "str0m",
+]
+
+[[package]]
+name = "rork-stream-dev-server"
+version = "0.1.0"
+dependencies = [
  "str0m",
 ]
 

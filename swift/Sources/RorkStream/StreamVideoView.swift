@@ -48,8 +48,8 @@ open class StreamVideoView: UIView {
         let scale = min(bounds.width / videoSize.width, bounds.height / videoSize.height)
         let shown = CGSize(width: videoSize.width * scale, height: videoSize.height * scale)
         let origin = CGPoint(x: (bounds.width - shown.width) / 2, y: (bounds.height - shown.height) / 2)
-        let x = (point.x - origin.x) / scale
-        let y = (point.y - origin.y) / scale
+        let x = (point.x - bounds.minX - origin.x) / scale
+        let y = (point.y - bounds.minY - origin.y) / scale
         guard x >= 0, y >= 0, x < videoSize.width, y < videoSize.height else {
             return nil
         }
