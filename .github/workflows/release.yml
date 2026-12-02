@@ -1,0 +1,49 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Semantic version to release, such as 0.1.0 or 0.1.0-beta.1
+        required: true
+      prerelease:
+        description: Mark the GitHub release as a pre-release
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - Package.swift
+      - scripts/release.sh
+      - scripts/build-xcframework.sh
+      - .github/workflows/release.yml
+
+permissions:
+  contents: read
+
+jobs:
+  dry-run:
+    if: github.event_name == 'pull_request'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - run: scripts/release.sh --dry-run 0.0.0
+
+  release:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          PRERELEASE: ${{ inputs.prerelease && '--prerelease' || '' }}
+        run: scripts/release.sh $PRERELEASE "$VERSION"

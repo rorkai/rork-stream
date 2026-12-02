@@ -15,6 +15,7 @@ offer to the sender and brings back the answer by whatever means the sender spea
 | `crates/rork-stream-dev-server` | A local server for development and tests: an ICE-lite peer that loops an H.264 file and echoes data channel messages |
 | `Package.swift`, `swift/` | `RorkStream`, the Swift package: the session, a VideoToolbox decoder and a display view |
 | `scripts/build-xcframework.sh` | Builds the library from source into `build/RorkStreamFFI.xcframework` |
+| `scripts/release.sh` | Publishes a release whose prebuilt xcframework SwiftPM downloads |
 | `demo/` | `RorkStreamDemo`, an iOS app that connects to the dev server, shows the video and measures touch round trips |
 
 ## Crypto backend
@@ -50,14 +51,15 @@ over decodes.
 
 ## Use from Swift
 
-Build the library first. No binary is checked in.
+Add the package to `Package.swift`, or by its URL in Xcode, and depend on the `RorkStream`
+product:
 
-```sh
-rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-scripts/build-xcframework.sh
+```swift
+.package(url: "https://github.com/rorkai/rork-stream", from: "0.1.0"),
 ```
 
-Then add the package by path, add the `RorkStream` product, and use it like this:
+Each release ships the Rust library prebuilt, as `RorkStreamFFI.xcframework.zip` on its GitHub
+release, and SwiftPM downloads it and checks its checksum. Use it like this:
 
 ```swift
 let session = StreamSession()
@@ -75,7 +77,35 @@ display. Enqueue that buffer on a `StreamVideoView`, which is backed by an
 drops frames up to the next key frame and calls its `keyframeNeeded` closure, which can call
 `requestKeyframe()` on the session.
 
-The package needs iOS 17 and runs on devices and Apple silicon simulators.
+The package needs iOS 17 and runs on devices and Apple silicon simulators. It carries a privacy
+manifest, `PrivacyInfo.xcprivacy`, that declares no tracking and no collected data.
+
+### Build from source
+
+On a branch, or in a checkout where `scripts/build-xcframework.sh` has run, the package links
+`build/RorkStreamFFI.xcframework` instead of downloading it. No binary is checked in.
+
+```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+scripts/build-xcframework.sh
+```
+
+Then add the checkout by path. If Xcode resolved the package before the build, reset its package
+caches so it reads the manifest again.
+
+### Release
+
+The Release workflow, run by hand with a version, calls `scripts/release.sh`. The script builds
+and zips the xcframework, writes the version and the zip's checksum into `Package.swift` in a
+commit of its own, tags that commit, and uploads the zip to the GitHub release. The tag has to
+hold the checksum of its own asset, so the script makes the tag rather than reacting to one.
+
+The workflow does not sign the xcframework, because the repository holds no signing identity.
+To sign a release, run the script on a Mac whose keychain has an Apple Distribution identity:
+
+```sh
+SIGNING_IDENTITY="Apple Distribution: Example (TEAMID)" scripts/release.sh 1.2.3
+```
 
 ## Test
 
