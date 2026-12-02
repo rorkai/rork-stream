@@ -31,6 +31,8 @@ echo "== IPv6 only, UDP relay by name, relay only"
 check 'Relay(Udp)' ipv6_only --relay-only --turn turn:turn.test:3478 lab lab-secret
 echo "== IPv6 only, UDP relay by IPv4 address, relay only"
 check 'Relay(Udp)' ipv6_only --relay-only --turn turn:172.30.2.2:3478 lab lab-secret
+echo "== IPv6 only, TCP relay by name, relay only"
+check 'Relay(Tcp)' ipv6_only --relay-only --turn 'turn:turn.test:3478?transport=tcp' lab lab-secret
 echo "== IPv6 only, TLS relay on 443 by name, relay only"
 check 'Relay(Tls)' ipv6_only --relay-only --turn 'turns:turn.test:443?transport=tcp' lab lab-secret
 finish

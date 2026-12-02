@@ -25,28 +25,40 @@ pub(crate) struct Prefix {
 }
 
 impl Prefix {
-    /// Asks the resolver for `ipv4only.arpa`. Only DNS64 gives it an IPv6 address, and that
-    /// address holds the prefix (RFC 7050 section 3). Blocks while the resolver works.
-    pub fn discover() -> Option<Prefix> {
-        let addresses = ("ipv4only.arpa", 0).to_socket_addrs().ok()?;
-        addresses
-            .filter_map(|a| match a.ip() {
-                IpAddr::V6(v6) => Prefix::of(v6),
-                IpAddr::V4(_) => None,
-            })
-            .next()
+    /// Asks the resolver for `ipv4only.arpa`. Only DNS64 gives it IPv6 addresses, and each
+    /// holds a prefix of the network's NAT64s (RFC 7050 section 3). Blocks while the resolver
+    /// works.
+    pub fn discover() -> Vec<Prefix> {
+        let mut prefixes = Vec::new();
+        for address in ("ipv4only.arpa", 0).to_socket_addrs().into_iter().flatten() {
+            if let IpAddr::V6(v6) = address.ip()
+                && let Some(prefix) = Prefix::of(v6)
+                && !prefixes.contains(&prefix)
+            {
+                prefixes.push(prefix);
+            }
+        }
+        prefixes
     }
 
-    /// The prefix under which `synthesized` holds one of the well-known addresses.
+    /// The prefix under which `synthesized` holds one of the well-known addresses. An address
+    /// that holds one at more than one length is skipped, because the answer for the other
+    /// well-known address settles it (RFC 7050 section 3).
     fn of(synthesized: Ipv6Addr) -> Option<Prefix> {
         let bytes = synthesized.octets();
-        LAYOUTS.iter().find_map(|&(len, at)| {
+        let mut matches = LAYOUTS.iter().filter(|(_, at)| {
             let embedded = Ipv4Addr::from(at.map(|i| bytes[i]));
-            WELL_KNOWN.contains(&embedded).then(|| {
-                let mut prefix = [0; 16];
-                prefix[..len / 8].copy_from_slice(&bytes[..len / 8]);
-                Prefix { bytes: prefix, len }
-            })
+            WELL_KNOWN.contains(&embedded)
+        });
+        let (len, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let mut prefix = [0; 16];
+        prefix[..len / 8].copy_from_slice(&bytes[..len / 8]);
+        Some(Prefix {
+            bytes: prefix,
+            len: *len,
         })
     }
 
@@ -102,5 +114,8 @@ mod tests {
         let prefix = Prefix::of(v6("2001:db8:122:344:c0:0:aa00:0")).unwrap();
         assert_eq!(prefix.len, 64);
         assert_eq!(Prefix::of(v6("2001:db8::1")), None);
+        // 192.0.0.170 under 2001:db8::/32, which also reads as 192.0.0.170 under /96.
+        assert_eq!(Prefix::of(v6("2001:db8:c000:aa::c000:aa")), None);
+        assert_eq!(Prefix::of(v6("2001:db8:c000:ab::")).map(|p| p.len), Some(32));
     }
 }

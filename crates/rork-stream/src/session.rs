@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr, SocketAddrV4, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -179,8 +179,8 @@ enum Command {
         relay: usize,
         addresses: Vec<SocketAddr>,
     },
-    /// The network has a NAT64 behind this prefix.
-    Nat64(Prefix),
+    /// The network has a NAT64 behind each of these prefixes.
+    Nat64(Vec<Prefix>),
 }
 
 enum Section {
@@ -196,7 +196,7 @@ struct Setup {
     pending: Option<SdpPendingOffer>,
     answered: bool,
     // The answer's IPv4 UDP candidates, which an IPv6-only network reaches only through NAT64.
-    remote_v4: Vec<SocketAddrV4>,
+    remote_v4: Vec<RemoteV4>,
     video: Option<Mid>,
     channels: Vec<ChannelId>,
 }
@@ -495,7 +495,7 @@ struct Loop {
     sockets: Vec<UdpSocket>,
     addresses: Vec<SocketAddr>,
     relays: Vec<Relay>,
-    remote_v4: Vec<SocketAddrV4>,
+    remote_v4: Vec<RemoteV4>,
     // The relayed candidate each relay added, withdrawn from ICE when the relay fails.
     relayed: Vec<Option<Candidate>>,
     deliveries: VecDeque<(usize, Delivery)>,
@@ -581,11 +581,15 @@ impl Loop {
                         }
                         self.deliveries.extend(out.into_iter().map(|d| (relay, d)));
                     }
-                    Command::Nat64(prefix) => {
-                        for v4 in &self.remote_v4 {
-                            let synthesized = SocketAddr::new(prefix.synthesize(*v4.ip()).into(), v4.port());
-                            if let Ok(candidate) = Candidate::host(synthesized, "udp") {
-                                self.rtc.add_remote_candidate(candidate);
+                    Command::Nat64(prefixes) => {
+                        let candidates = prefixes
+                            .iter()
+                            .flat_map(|p| self.remote_v4.iter().filter_map(|r| r.through(*p)))
+                            .collect::<Vec<_>>();
+                        for candidate in candidates {
+                            self.rtc.add_remote_candidate(candidate);
+                            if self.drain(handler).is_none() {
+                                return self.set_state(handler, State::Closed);
                             }
                         }
                     }
@@ -693,15 +697,15 @@ impl Loop {
                         .map(Iterator::collect)
                         .unwrap_or_default();
                     // A server named by an IPv4 address, or by a name without DNS64, is reached
-                    // through NAT64 from an IPv6-only network.
-                    if !addresses.iter().any(SocketAddr::is_ipv6)
-                        && let Some(prefix) = Prefix::discover()
-                    {
-                        let synthesized = addresses
-                            .iter()
-                            .filter_map(|a| match a.ip() {
-                                IpAddr::V4(v4) => Some(SocketAddr::new(prefix.synthesize(v4).into(), a.port())),
-                                IpAddr::V6(_) => None,
+                    // through NAT64 from a network with no IPv4 route.
+                    if !addresses.iter().any(|a| a.is_ipv6() || routable(*a)) {
+                        let synthesized = Prefix::discover()
+                            .into_iter()
+                            .flat_map(|p| {
+                                addresses.iter().filter_map(move |a| match a.ip() {
+                                    IpAddr::V4(v4) => Some(SocketAddr::new(p.synthesize(v4).into(), a.port())),
+                                    IpAddr::V6(_) => None,
+                                })
                             })
                             .collect::<Vec<_>>();
                         addresses.extend(synthesized);
@@ -723,9 +727,8 @@ impl Loop {
         let _ = std::thread::Builder::new()
             .name("stream-nat64-lookup".into())
             .spawn(move || {
-                if let Some(prefix) = Prefix::discover()
-                    && commands.send(Command::Nat64(prefix)).is_ok()
-                {
+                let prefixes = Prefix::discover();
+                if !prefixes.is_empty() && commands.send(Command::Nat64(prefixes)).is_ok() {
                     let _ = waker.wake();
                 }
             });
@@ -887,29 +890,54 @@ impl Loop {
     }
 }
 
+/// A candidate from the answer with an IPv4 address, kept as its SDP fields so a synthesized
+/// copy keeps its priority and type.
+struct RemoteV4 {
+    fields: Vec<String>,
+    ip: Ipv4Addr,
+}
+
+impl RemoteV4 {
+    /// The candidate with its address moved under a NAT64 prefix.
+    fn through(&self, prefix: Prefix) -> Option<Candidate> {
+        let mut fields = self.fields.clone();
+        fields[4] = prefix.synthesize(self.ip).to_string();
+        Candidate::from_sdp_string(&format!("candidate:{}", fields.join(" "))).ok()
+    }
+}
+
 /// The IPv4 UDP candidates for the first component in an SDP, from its `a=candidate` lines
 /// (RFC 8839 section 5.1).
-fn ipv4_candidates(sdp: &str) -> Vec<SocketAddrV4> {
-    let mut out = Vec::new();
+fn ipv4_candidates(sdp: &str) -> Vec<RemoteV4> {
+    let mut out: Vec<RemoteV4> = Vec::new();
     for line in sdp.lines() {
-        let Some(fields) = line.trim().strip_prefix("a=candidate:") else {
+        let Some(attribute) = line.trim().strip_prefix("a=candidate:") else {
             continue;
         };
-        let fields: Vec<&str> = fields.split_whitespace().collect();
-        let [_, component, transport, _, address, port, ..] = fields[..] else {
+        let fields: Vec<String> = attribute.split_whitespace().map(str::to_owned).collect();
+        let [_, component, transport, _, address, ..] = &fields[..] else {
             continue;
         };
-        if component != "1" || !transport.eq_ignore_ascii_case("udp") {
+        if component.parse::<u16>() != Ok(1) || !transport.eq_ignore_ascii_case("udp") {
             continue;
         }
-        if let (Ok(ip), Ok(port)) = (address.parse(), port.parse()) {
-            let candidate = SocketAddrV4::new(ip, port);
-            if !out.contains(&candidate) {
-                out.push(candidate);
-            }
+        let Ok(ip) = address.parse() else { continue };
+        if !out.iter().any(|r| r.fields == fields) {
+            out.push(RemoteV4 { fields, ip });
         }
     }
     out
+}
+
+/// Whether the host has a route to `address`. Connecting a UDP socket asks the routing table and
+/// sends nothing.
+fn routable(address: SocketAddr) -> bool {
+    let any = if address.is_ipv4() {
+        SocketAddr::from(([0, 0, 0, 0], 0))
+    } else {
+        SocketAddr::from(([0u16; 8], 0))
+    };
+    std::net::UdpSocket::bind(any).and_then(|s| s.connect(address)).is_ok()
 }
 
 /// The relayed address a relay's packets arrive at, which is where str0m's relayed candidate
