@@ -59,7 +59,6 @@ final class StreamModel {
         do {
             try session.addVideo()
             try session.addAudio()
-            _ = try session.addChannel(label: "events")
             let input = try session.addChannel(label: "input", ordered: false, maxRetransmits: 0)
             let offer = try session.createOffer()
             var request = URLRequest(url: url)

@@ -44,18 +44,5 @@ let project = Project(
         // that uses the whole package adds to a Release build.
         app("RorkStreamSizeLinked", dependencies: [.package(product: "RorkStream")]),
         app("RorkStreamSizeEmpty", dependencies: []),
-        // Drives Settings while scripts/record-test-video.sh records the screen. It runs from the
-        // demo app's test host and never touches the demo itself.
-        .target(
-            name: "RorkStreamSettingsTour",
-            destinations: [.iPhone],
-            product: .uiTests,
-            bundleId: "dev.rorkstream.RorkStreamSettingsTour",
-            deploymentTargets: .iOS("17.0"),
-            infoPlist: .default,
-            sources: ["RorkStreamSettingsTour/**"],
-            dependencies: [.target(name: "RorkStreamDemo")],
-            settings: .settings(base: settings)
-        ),
     ]
 )

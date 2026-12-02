@@ -4,7 +4,7 @@ import SwiftUI
 /// The video, the numbers, and a connect button.
 struct ContentView: View {
     @State private var model = StreamModel()
-    @State private var address = "http://127.0.0.1:8189/offer"
+    @State private var address = "http://127.0.0.1:8080/offer"
     @State private var loopback = true
 
     var body: some View {
