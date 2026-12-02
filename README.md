@@ -102,7 +102,7 @@ two shapes cross it, as a 720×1566 portrait clip at 30 and 60 fps. An H.264 fil
 rate, so the dev server's `--fps` sets the pace and should match the clip.
 
 In a second terminal, generate the demo project with [Tuist](https://tuist.dev), which
-[mise](https://mise.jdx.dev) installs at the version in `demo/mise.toml`, and open it:
+[mise](https://mise.jdx.dev) installs at the version `demo/mise.toml` and `demo/mise.lock` pin, and open it:
 
 ```sh
 cd demo && mise install && mise exec -- tuist generate
