@@ -1,5 +1,6 @@
 //! A receive-only WebRTC session: one offer, one answer, then a thread that owns the network.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -94,6 +95,9 @@ pub enum State {
     Disconnected = 4,
     /// The session ended, after `stop` or because the peer closed it.
     Closed = 5,
+    /// The session has no path left to the peer, because it has no direct path and every relay
+    /// failed. `Closed` follows.
+    Failed = 6,
 }
 
 /// One H.264 access unit, ready for a decoder.
@@ -483,7 +487,9 @@ struct Loop {
     sockets: Vec<UdpSocket>,
     addresses: Vec<SocketAddr>,
     relays: Vec<Relay>,
-    deliveries: Vec<(usize, Delivery)>,
+    // The relayed candidate each relay added, withdrawn from ICE when the relay fails.
+    relayed: Vec<Option<Candidate>>,
+    deliveries: VecDeque<(usize, Delivery)>,
     path: Option<Path>,
     poll: Poll,
     inbox: mpsc::Receiver<Command>,
@@ -508,13 +514,14 @@ impl Loop {
             .filter_map(|server| Some((server, ServerUrl::parse(&server.url)?)))
             .enumerate()
             .map(|(i, (server, url))| Relay::new(server, url, Token(RELAY_TOKENS + i), base))
-            .collect();
+            .collect::<Vec<_>>();
         Loop {
+            relayed: vec![None; relays.len()],
             rtc: setup.rtc,
             sockets: setup.sockets,
             addresses,
             relays,
-            deliveries: Vec::new(),
+            deliveries: VecDeque::new(),
             path: None,
             poll,
             inbox,
@@ -603,19 +610,27 @@ impl Loop {
                 }
             }
             let now = Instant::now();
+            let mut relays_ran = false;
             for (i, relay) in self.relays.iter_mut().enumerate() {
                 if relay.deadline().is_some_and(|at| at <= now) {
                     let mut out = Vec::new();
                     relay.timeout(now, &mut out);
                     self.deliveries.extend(out.into_iter().map(|d| (i, d)));
+                    relays_ran = true;
                 }
             }
-            if now >= deadline {
-                let _ = self.rtc.handle_input(Input::Timeout(Instant::now()));
+            if now >= deadline || relays_ran {
+                if now >= deadline {
+                    let _ = self.rtc.handle_input(Input::Timeout(Instant::now()));
+                }
                 let Some(next) = self.drain(handler) else {
                     return self.set_state(handler, State::Closed);
                 };
                 deadline = next;
+            }
+            if self.stranded() {
+                self.set_state(handler, State::Failed);
+                return self.set_state(handler, State::Closed);
             }
         }
     }
@@ -661,30 +676,29 @@ impl Loop {
         }
     }
 
-    /// Hands what relays delivered to str0m: new relayed candidates and the peer's packets.
-    fn deliver(&mut self, handler: &mut dyn Handler) {
-        while !self.deliveries.is_empty() {
-            for (relay, delivery) in std::mem::take(&mut self.deliveries) {
-                match delivery {
-                    Delivery::Allocated { relayed, local } => {
-                        if let Ok(candidate) = Candidate::relayed(relayed, local, "udp") {
-                            self.rtc.add_local_candidate(candidate);
-                        }
-                    }
-                    Delivery::Data { peer, data } => {
-                        if is_media(&data) {
-                            let transport = self.relays[relay].url.transport;
-                            self.arrived_over(Path::Relay(transport), handler);
-                        }
-                        if let Ok(receive) =
-                            Receive::new(Protocol::Udp, peer, relayed_address(&self.relays[relay]), &data)
-                        {
-                            let _ = self.rtc.handle_input(Input::Receive(Instant::now(), receive));
-                        }
-                    }
+    /// Hands one thing a relay delivered to str0m, a new relayed candidate or a peer's packet.
+    fn deliver(&mut self, relay: usize, delivery: Delivery, handler: &mut dyn Handler) {
+        match delivery {
+            Delivery::Allocated { relayed, local } => {
+                if let Ok(candidate) = Candidate::relayed(relayed, local, "udp") {
+                    self.relayed[relay] = self.rtc.add_local_candidate(candidate).cloned();
+                }
+            }
+            Delivery::Data { peer, data } => {
+                if is_media(&data) {
+                    let transport = self.relays[relay].url.transport;
+                    self.arrived_over(Path::Relay(transport), handler);
+                }
+                if let Ok(receive) = Receive::new(Protocol::Udp, peer, relayed_address(&self.relays[relay]), &data) {
+                    let _ = self.rtc.handle_input(Input::Receive(Instant::now(), receive));
                 }
             }
         }
+    }
+
+    /// Whether the peer is out of reach, with no direct path and every relay failed.
+    fn stranded(&self) -> bool {
+        self.sockets.is_empty() && self.relays.iter().all(|r| r.failed)
     }
 
     fn arrived_over(&mut self, path: Path, handler: &mut dyn Handler) {
@@ -694,23 +708,32 @@ impl Loop {
         }
     }
 
-    /// Sends what str0m has queued and hands out its events. Returns when str0m next needs a
-    /// timeout, or `None` once the session is over.
+    /// Sends what str0m has queued and hands out its events, then feeds it what relays delivered,
+    /// one input at a time with a full drain after each. Returns when str0m next needs a timeout,
+    /// or `None` once the session is over.
     fn drain(&mut self, handler: &mut dyn Handler) -> Option<Instant> {
-        self.deliver(handler);
         loop {
-            match self.rtc.poll_output() {
-                Ok(Output::Timeout(deadline)) => {
-                    if !self.deliveries.is_empty() {
-                        self.deliver(handler);
-                        continue;
-                    }
-                    if !self.rtc.is_alive() {
-                        return None;
-                    }
+            let deadline = self.poll_output(handler)?;
+            let dead = (0..self.relays.len()).find(|&i| self.relays[i].failed && self.relayed[i].is_some());
+            if let Some(candidate) = dead.and_then(|i| self.relayed[i].take()) {
+                self.rtc.direct_api().invalidate_candidate(&candidate);
+                continue;
+            }
+            match self.deliveries.pop_front() {
+                Some((relay, delivery)) => self.deliver(relay, delivery, handler),
+                None => {
                     let relays = self.relays.iter().filter_map(Relay::deadline);
                     return Some(relays.fold(deadline, Instant::min));
                 }
+            }
+        }
+    }
+
+    /// Polls str0m until it asks for a timeout, sending its packets and handing out its events.
+    fn poll_output(&mut self, handler: &mut dyn Handler) -> Option<Instant> {
+        loop {
+            match self.rtc.poll_output() {
+                Ok(Output::Timeout(deadline)) => return self.rtc.is_alive().then_some(deadline),
                 Ok(Output::Transmit(transmit)) => {
                     if let Some(i) = self.addresses.iter().position(|a| *a == transmit.source) {
                         let _ = self.sockets[i].send_to(&transmit.contents, transmit.destination);

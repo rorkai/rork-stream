@@ -53,7 +53,8 @@ session.start(Box::new(handler))?;
 To reach a sender through a relay, add TURN servers before the offer. The session allocates a
 relayed candidate on each once it starts and races them against the direct path, and the handler's
 `path` reports which one media took. `Config::relay_only` skips the direct path, as for a retry
-after it failed.
+after it failed. A session with no direct path whose relays all failed reports `State::Failed`,
+then `Closed`.
 
 ```rust
 session.add_ice_server(IceServer {
@@ -140,12 +141,13 @@ cargo test
 `crates/rork-stream/tests/streaming.rs` connects the client to the dev server over
 127.0.0.1. It checks that 30 KB frames arrive whole and in order and that a data channel
 message comes back. `crates/rork-stream/tests/relay.rs` runs a TURN server in the test process
-and checks that a relay-only session streams through it and that the direct path wins the race
-when it works.
+and checks that a relay-only session streams through it, that the direct path wins the race when
+it works, and that a relay-only session fails when its relay is unreachable.
 
 `scripts/net-lab/turn.sh` runs the receiver through [coturn](https://github.com/coturn/coturn)
 in Docker, with UDP to the sender blocked and with all UDP blocked, and prints the path, the first
-frame and the frame rate of each case.
+frame and the frame rate of each case. It fails when a case takes another path than expected or
+streams below 55 fps.
 
 ## Demo
 

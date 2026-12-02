@@ -32,6 +32,7 @@ extern "C" {
 #define RORK_STREAM_STATE_CONNECTED 3
 #define RORK_STREAM_STATE_DISCONNECTED 4
 #define RORK_STREAM_STATE_CLOSED 5
+#define RORK_STREAM_STATE_FAILED 6
 
 typedef struct RorkStreamSession RorkStreamSession;
 

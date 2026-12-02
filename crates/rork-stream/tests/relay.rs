@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use rork_stream::{Config, Handler, IceServer, Interfaces, Path, RelayTransport, Session, VideoFrame};
+use rork_stream::{Config, Handler, IceServer, Interfaces, Path, RelayTransport, Session, State, VideoFrame};
 use rork_stream_dev_server::{Sender, Video};
 use turn_server_proto::api::{TurnServerApi, TurnServerPollRet};
 use turn_server_proto::server::TurnServer;
@@ -17,6 +17,7 @@ use turn_server_proto::types::prelude::DelayedTransmitBuild;
 use turn_server_proto::types::{Instant as TurnInstant, TransportType};
 
 enum Seen {
+    State(State),
     Path(Path),
     Frame,
 }
@@ -24,7 +25,9 @@ enum Seen {
 struct Collect(mpsc::Sender<Seen>);
 
 impl Handler for Collect {
-    fn state(&mut self, _: rork_stream::State) {}
+    fn state(&mut self, state: State) {
+        let _ = self.0.send(Seen::State(state));
+    }
     fn video(&mut self, _: VideoFrame<'_>) {
         let _ = self.0.send(Seen::Frame);
     }
@@ -156,7 +159,7 @@ fn stream(relay: &Relay, relay_only: bool) -> (Vec<Path>, usize) {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Seen::Path(path)) => paths.push(path),
             Ok(Seen::Frame) => frames += 1,
-            Err(_) => {}
+            Ok(Seen::State(_)) | Err(_) => {}
         }
     }
     session.stop();
@@ -177,4 +180,37 @@ fn the_direct_path_wins_the_race_when_it_works() {
     let (paths, frames) = stream(&relay, false);
     assert!(frames >= 30, "got {frames} frames");
     assert_eq!(paths, [Path::Direct]);
+}
+
+#[test]
+fn a_relay_only_session_fails_once_its_relay_is_unreachable() {
+    let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = closed.local_addr().unwrap();
+    drop(closed);
+    let sender = Sender::new(Video::synthetic(120, 30, 20_000, 60), [127, 0, 0, 1].into());
+    let session = Session::new(Config {
+        interfaces: Interfaces::Loopback,
+        relay_only: true,
+    });
+    session.add_ice_server(IceServer {
+        url: format!("turn:{address}"),
+        username: Some("user".into()),
+        credential: Some("password".into()),
+    });
+    session.add_video().unwrap();
+    let offer = session.create_offer().unwrap();
+    session.apply_answer(&sender.answer(&offer).unwrap()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    session.start(Box::new(Collect(tx))).unwrap();
+    let mut states = Vec::new();
+    while let Ok(seen) = rx.recv_timeout(Duration::from_secs(10)) {
+        if let Seen::State(state) = seen {
+            states.push(state);
+            if state == State::Closed {
+                break;
+            }
+        }
+    }
+    session.stop();
+    assert_eq!(states, [State::Checking, State::Failed, State::Closed]);
 }

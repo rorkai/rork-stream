@@ -23,6 +23,8 @@ use turn_client_proto::udp::TurnClientUdp;
 
 use crate::session::IceServer;
 
+const MAX_OUTGOING: usize = 256 * 1024;
+
 turn_client_proto::impl_client!(Client, (Udp, TurnClientUdp), (Tcp, TurnClientTcp));
 
 /// How the session reaches a TURN server.
@@ -391,7 +393,7 @@ impl Relay {
                 self.send(peer, &data, now, out);
             }
         }
-        if failed && self.relayed.is_none() {
+        if failed {
             self.fail();
         }
     }
@@ -456,11 +458,12 @@ impl Relay {
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    self.failed = true;
-                    break;
-                }
+                Err(_) => return self.fail(),
             }
+        }
+        // A receiver sends little, so a backlog this large means the server stopped reading.
+        if self.outgoing.len() > MAX_OUTGOING {
+            self.fail();
         }
     }
 

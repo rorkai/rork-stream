@@ -28,6 +28,9 @@ public final class StreamSession: @unchecked Sendable {
         case disconnected = 4
         /// The session ended.
         case closed = 5
+        /// No path to the peer is left, with no direct path and every relay failed. `closed`
+        /// follows.
+        case failed = 6
     }
 
     /// The way media reaches the session.
