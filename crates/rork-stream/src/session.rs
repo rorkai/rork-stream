@@ -25,6 +25,23 @@ const WAKER: Token = Token(usize::MAX);
 /// section 3.5 leaves the rate to the receiver, and a sender's encoder can only answer so fast.
 const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(300);
 
+/// The H.264 payload types the session offers, as str0m 0.26 enables them: payload type, its
+/// retransmission payload type, packetization mode 1, and profile_idc with its constraint flags.
+const H264_FORMATS: [(u8, u8, bool, u32); 7] = [
+    (127, 121, true, 0x4200),
+    (125, 107, false, 0x4200),
+    (108, 109, true, 0x42e0),
+    (124, 120, false, 0x42e0),
+    (123, 119, true, 0x4d00),
+    (35, 36, false, 0x4d00),
+    (114, 115, true, 0x6400),
+];
+
+/// The highest H.264 level the session says it decodes, 5.2. str0m 0.26 offers 3.1, whose
+/// 108,000 macroblocks a second (ITU-T H.264 table A-1) hold a sender that honours it to 31 fps
+/// at 638×1386.
+const H264_LEVEL: u32 = 0x34;
+
 /// How long `stop` lets the closing messages go out before it gives up on them.
 const CLOSE_DRAIN: Duration = Duration::from_millis(200);
 
@@ -172,12 +189,13 @@ pub struct Session {
 impl Session {
     /// Creates a session that has not offered anything yet.
     pub fn new(config: Config) -> Session {
-        let rtc = Rtc::builder()
-            .clear_codecs()
-            .enable_h264(true)
-            .enable_opus(true, false)
-            .set_dtls_version(DtlsVersion::Auto)
-            .build(Instant::now());
+        let mut builder = Rtc::builder().clear_codecs().set_dtls_version(DtlsVersion::Auto);
+        for (pt, resend, mode, profile) in H264_FORMATS {
+            builder
+                .codec_config()
+                .add_h264(pt.into(), Some(resend.into()), mode, profile << 8 | H264_LEVEL);
+        }
+        let rtc = builder.enable_opus(true, false).build(Instant::now());
         Session {
             config,
             ice_servers: Mutex::new(Vec::new()),
