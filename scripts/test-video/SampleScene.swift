@@ -14,13 +14,6 @@ struct SampleScene: View {
                 RowList()
                     .offset(y: -scrollOffset)
                 MovingShapes(time: time, size: geometry.size)
-                Text(String(format: "%05.2f s", time))
-                    .font(.system(size: 18, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.white)
-                    .padding(8)
-                    .background(.black.opacity(0.7), in: .rect(cornerRadius: 8))
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
         .clipped()
