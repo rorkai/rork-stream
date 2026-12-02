@@ -162,41 +162,38 @@ impl Relay {
         [self.wait, self.give_up].into_iter().flatten().min()
     }
 
-    /// Opens the socket to the server's address, once a lookup found it.
+    /// Opens a socket to the first of the server's addresses that the host has a route to, once
+    /// a lookup found them. An IPv6-only network refuses an IPv4 address at once, so a
+    /// synthesized NAT64 address after it gets its turn. The allocation is IPv4 whatever family
+    /// reaches the server (RFC 6156 section 4.2).
     pub fn connect(&mut self, addresses: &[SocketAddr], registry: &Registry, now: Instant, out: &mut Vec<Delivery>) {
-        // The peers this crate talks to advertise IPv4 host candidates, which only an IPv4
-        // allocation reaches (RFC 8656 section 3.6), so an IPv4 server address comes first.
-        let Some(server) = addresses
-            .iter()
-            .find(|a| a.is_ipv4())
-            .or_else(|| addresses.first())
-            .copied()
-        else {
-            return self.fail();
-        };
-        self.server = Some(server);
-        let opened = match self.url.transport {
-            RelayTransport::Udp => open_udp(server).map(Socket::Udp),
-            RelayTransport::Tcp | RelayTransport::Tls => TcpStream::connect(server).map(|stream| Socket::Tcp {
-                stream,
-                connected: false,
-            }),
-        };
-        let Ok(mut socket) = opened else { return self.fail() };
-        let registered = match &mut socket {
-            Socket::Udp(udp) => registry.register(udp, self.token, Interest::READABLE),
-            Socket::Tcp { stream, .. } => {
-                registry.register(stream, self.token, Interest::READABLE | Interest::WRITABLE)
+        for &server in addresses {
+            let opened = match self.url.transport {
+                RelayTransport::Udp => open_udp(server).map(Socket::Udp),
+                RelayTransport::Tcp | RelayTransport::Tls => TcpStream::connect(server).map(|stream| Socket::Tcp {
+                    stream,
+                    connected: false,
+                }),
+            };
+            let Ok(mut socket) = opened else { continue };
+            let registered = match &mut socket {
+                Socket::Udp(udp) => registry.register(udp, self.token, Interest::READABLE),
+                Socket::Tcp { stream, .. } => {
+                    registry.register(stream, self.token, Interest::READABLE | Interest::WRITABLE)
+                }
+            };
+            if registered.is_err() {
+                continue;
             }
-        };
-        if registered.is_err() {
-            return self.fail();
+            let udp = matches!(socket, Socket::Udp(_));
+            self.server = Some(server);
+            self.socket = Some(socket);
+            if udp {
+                self.start_client(now, out);
+            }
+            return;
         }
-        let udp = matches!(socket, Socket::Udp(_));
-        self.socket = Some(socket);
-        if udp {
-            self.start_client(now, out);
-        }
+        self.fail();
     }
 
     /// Reads what the socket has and writes what waits, after the poll reported it ready.

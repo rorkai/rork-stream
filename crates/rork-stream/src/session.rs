@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, SocketAddrV4, ToSocketAddrs};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -18,6 +18,7 @@ use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
+use crate::nat64::Prefix;
 use crate::net::{self, Interfaces};
 use crate::relay::{Delivery, Relay, RelayTransport, ServerUrl};
 
@@ -178,6 +179,8 @@ enum Command {
         relay: usize,
         addresses: Vec<SocketAddr>,
     },
+    /// The network has a NAT64 behind this prefix.
+    Nat64(Prefix),
 }
 
 enum Section {
@@ -192,6 +195,8 @@ struct Setup {
     sockets: Vec<UdpSocket>,
     pending: Option<SdpPendingOffer>,
     answered: bool,
+    // The answer's IPv4 UDP candidates, which an IPv6-only network reaches only through NAT64.
+    remote_v4: Vec<SocketAddrV4>,
     video: Option<Mid>,
     channels: Vec<ChannelId>,
 }
@@ -239,6 +244,7 @@ impl Session {
                 sockets: Vec::new(),
                 pending: None,
                 answered: false,
+                remote_v4: Vec::new(),
                 video: None,
                 channels: Vec::new(),
             }))),
@@ -362,6 +368,7 @@ impl Session {
                 .accept_answer(pending, answer)
                 .map_err(|e| Error::Sdp(e.to_string()))?;
             setup.answered = true;
+            setup.remote_v4 = ipv4_candidates(sdp);
             Ok(())
         })
     }
@@ -392,7 +399,8 @@ impl Session {
             .name("stream-session".into())
             .spawn(move || {
                 let mut io = Loop::new(setup, poll, inbox, &servers);
-                io.look_up_relays(lookups.0, lookups.1);
+                io.look_up_relays(lookups.0.clone(), lookups.1.clone());
+                io.look_up_nat64(lookups.0, lookups.1);
                 io.run(handler.as_mut());
             })?;
         *step = Step::Running(Running {
@@ -487,6 +495,7 @@ struct Loop {
     sockets: Vec<UdpSocket>,
     addresses: Vec<SocketAddr>,
     relays: Vec<Relay>,
+    remote_v4: Vec<SocketAddrV4>,
     // The relayed candidate each relay added, withdrawn from ICE when the relay fails.
     relayed: Vec<Option<Candidate>>,
     deliveries: VecDeque<(usize, Delivery)>,
@@ -520,6 +529,7 @@ impl Loop {
         Loop {
             relayed: vec![None; relays.len()],
             rtc: setup.rtc,
+            remote_v4: setup.remote_v4,
             sockets: setup.sockets,
             addresses,
             relays,
@@ -570,6 +580,14 @@ impl Loop {
                             r.connect(&addresses, self.poll.registry(), Instant::now(), &mut out);
                         }
                         self.deliveries.extend(out.into_iter().map(|d| (relay, d)));
+                    }
+                    Command::Nat64(prefix) => {
+                        for v4 in &self.remote_v4 {
+                            let synthesized = SocketAddr::new(prefix.synthesize(*v4.ip()).into(), v4.port());
+                            if let Ok(candidate) = Candidate::host(synthesized, "udp") {
+                                self.rtc.add_remote_candidate(candidate);
+                            }
+                        }
                     }
                 }
                 let Some(next) = self.drain(handler) else {
@@ -670,15 +688,47 @@ impl Loop {
             let _ = std::thread::Builder::new()
                 .name("stream-turn-lookup".into())
                 .spawn(move || {
-                    let addresses = (host.as_str(), port)
+                    let mut addresses: Vec<SocketAddr> = (host.as_str(), port)
                         .to_socket_addrs()
                         .map(Iterator::collect)
                         .unwrap_or_default();
+                    // A server named by an IPv4 address, or by a name without DNS64, is reached
+                    // through NAT64 from an IPv6-only network.
+                    if !addresses.iter().any(SocketAddr::is_ipv6)
+                        && let Some(prefix) = Prefix::discover()
+                    {
+                        let synthesized = addresses
+                            .iter()
+                            .filter_map(|a| match a.ip() {
+                                IpAddr::V4(v4) => Some(SocketAddr::new(prefix.synthesize(v4).into(), a.port())),
+                                IpAddr::V6(_) => None,
+                            })
+                            .collect::<Vec<_>>();
+                        addresses.extend(synthesized);
+                    }
                     if commands.send(Command::Resolved { relay, addresses }).is_ok() {
                         let _ = waker.wake();
                     }
                 });
         }
+    }
+
+    /// Looks for a NAT64 prefix on a thread of its own when the session has an IPv6 address and
+    /// the answer offers IPv4 candidates, which only NAT64 lets it reach from an IPv6-only
+    /// network. A prefix found comes back as `Command::Nat64`.
+    fn look_up_nat64(&self, commands: mpsc::Sender<Command>, waker: Arc<Waker>) {
+        if self.remote_v4.is_empty() || !self.addresses.iter().any(SocketAddr::is_ipv6) {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("stream-nat64-lookup".into())
+            .spawn(move || {
+                if let Some(prefix) = Prefix::discover()
+                    && commands.send(Command::Nat64(prefix)).is_ok()
+                {
+                    let _ = waker.wake();
+                }
+            });
     }
 
     /// Hands one thing a relay delivered to str0m, a new relayed candidate or a peer's packet.
@@ -835,6 +885,31 @@ impl Loop {
             self.last_keyframe_request = Some(now);
         }
     }
+}
+
+/// The IPv4 UDP candidates for the first component in an SDP, from its `a=candidate` lines
+/// (RFC 8839 section 5.1).
+fn ipv4_candidates(sdp: &str) -> Vec<SocketAddrV4> {
+    let mut out = Vec::new();
+    for line in sdp.lines() {
+        let Some(fields) = line.trim().strip_prefix("a=candidate:") else {
+            continue;
+        };
+        let fields: Vec<&str> = fields.split_whitespace().collect();
+        let [_, component, transport, _, address, port, ..] = fields[..] else {
+            continue;
+        };
+        if component != "1" || !transport.eq_ignore_ascii_case("udp") {
+            continue;
+        }
+        if let (Ok(ip), Ok(port)) = (address.parse(), port.parse()) {
+            let candidate = SocketAddrV4::new(ip, port);
+            if !out.contains(&candidate) {
+                out.push(candidate);
+            }
+        }
+    }
+    out
 }
 
 /// The relayed address a relay's packets arrive at, which is where str0m's relayed candidate

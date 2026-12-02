@@ -6,6 +6,7 @@
 //! Swift.
 
 pub mod ffi;
+mod nat64;
 mod net;
 mod relay;
 mod session;

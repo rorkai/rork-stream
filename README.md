@@ -17,7 +17,7 @@ offer to the sender and brings back the answer by whatever means the sender spea
 | `Package.swift`, `swift/` | `RorkStream`, the Swift package: the session, a VideoToolbox decoder and a display view |
 | `scripts/build-xcframework.sh` | Builds the library from source into `build/RorkStreamFFI.xcframework` |
 | `scripts/release.sh` | Publishes a release whose prebuilt xcframework SwiftPM downloads |
-| `scripts/net-lab/` | A Docker lab that streams through coturn on networks that block the direct path |
+| `scripts/net-lab/` | A Docker lab that streams through coturn and NAT64 on networks that block the direct path |
 | `demo/` | `RorkStreamDemo`, an iOS app that connects to the dev server, shows the video and measures touch round trips |
 
 ## Crypto backend
@@ -66,6 +66,11 @@ session.add_ice_server(IceServer {
 
 Relayed candidates are not in the offer. The sender learns them from the checks that arrive from
 them, which suits a sender that answers checks rather than sends its own, such as an ICE lite one.
+
+On an IPv6-only network with NAT64, the session finds the network's prefix by looking up
+`ipv4only.arpa` (RFC 7050) and adds an IPv6 address under it for each IPv4 candidate in the
+answer (RFC 6052), so the direct path works through the NAT64. A TURN server named by an IPv4
+address, or by a name without an IPv6 one, gets the same treatment.
 
 `start` returns before ICE, DTLS and SCTP are up. Send on a channel once the handler's
 `channel_open` has reported it, because a message sent earlier is dropped.
@@ -147,7 +152,9 @@ it works, and that a relay-only session fails when its relay is unreachable.
 `scripts/net-lab/turn.sh` runs the receiver through [coturn](https://github.com/coturn/coturn)
 in Docker, with the sender's address unreachable and with all UDP blocked, and prints the path,
 the first frame and the frame rate of each case. It fails when a case takes another path than
-expected or streams below 55 fps.
+expected or streams below 55 fps. `scripts/net-lab/nat64.sh` runs it on an IPv6-only network
+behind [TAYGA](http://www.litech.org/tayga/) and CoreDNS's dns64, directly and through each
+kind of relay.
 
 ## Demo
 
@@ -223,7 +230,7 @@ at the time.
 
 - **Server-reflexive candidates.** A `stun:` server is accepted and not used, because a sender
   that answers checks learns the client's public address from them anyway.
-- **NAT64.** On an IPv6-only network an IPv4 sender candidate needs its synthesized IPv6 address
-  (RFC 6052), which the session does not derive yet.
+- **IPv6 relayed addresses.** A relay allocates an IPv4 address, which reaches senders with IPv4
+  candidates only.
 - **Trickle ICE** and ICE restarts.
 - **Audio playback.** Audio packets are received and dropped.
