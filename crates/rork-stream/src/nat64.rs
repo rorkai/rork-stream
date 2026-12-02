@@ -52,19 +52,29 @@ impl Prefix {
         prefixes
     }
 
-    /// The prefix under which `answer` holds a well-known address. Byte 8 and the suffix after
-    /// the address are zero in a synthesized address (RFC 6052 section 2.2), which leaves at
-    /// most one layout that fits.
+    /// The prefix under which `answer` holds a well-known address. Byte 8 is zero below /96
+    /// and the suffix after the address should be (RFC 6052 section 2.2). A layout with a zero
+    /// suffix wins, because at most one fits. One with a nonzero suffix, which RFC 6147 section
+    /// 5.2 allows, counts only when it is the single fit.
     fn of(answer: Ipv6Addr) -> Option<Prefix> {
         let bytes = answer.octets();
-        LAYOUTS.iter().find_map(|&(len, at)| {
-            let zeroed = len == 96 || (bytes[8] == 0 && bytes[at[3] + 1..].iter().all(|b| *b == 0));
-            let embedded = Ipv4Addr::from(at.map(|i| bytes[i]));
-            (zeroed && WELL_KNOWN.contains(&embedded)).then(|| {
-                let mut prefix = [0; 16];
-                prefix[..len / 8].copy_from_slice(&bytes[..len / 8]);
-                Prefix { bytes: prefix, len }
+        let fits = LAYOUTS
+            .iter()
+            .filter(|(len, at)| {
+                let embedded = Ipv4Addr::from(at.map(|i| bytes[i]));
+                WELL_KNOWN.contains(&embedded) && (*len == 96 || bytes[8] == 0)
             })
+            .collect::<Vec<_>>();
+        let zero_suffix = |at: &[usize; 4]| bytes[at[3] + 1..].iter().all(|b| *b == 0);
+        let (len, _) = match fits[..] {
+            [only] => only,
+            _ => fits.iter().copied().find(|(_, at)| zero_suffix(at))?,
+        };
+        let mut prefix = [0; 16];
+        prefix[..len / 8].copy_from_slice(&bytes[..len / 8]);
+        Some(Prefix {
+            bytes: prefix,
+            len: *len,
         })
     }
 
@@ -129,5 +139,8 @@ mod tests {
         // a /32 leaves the suffix zero.
         let found = Prefix::from_answers(&[v6("fd00:6464:c000:aa::c000:aa")]);
         assert_eq!(found.iter().map(|p| p.len).collect::<Vec<_>>(), [96]);
+        // A /64 with a nonzero suffix, its only reading.
+        let found = Prefix::from_answers(&[v6("2001:db8:122:344:c0:0:aa00:1")]);
+        assert_eq!(found.iter().map(|p| p.len).collect::<Vec<_>>(), [64]);
     }
 }

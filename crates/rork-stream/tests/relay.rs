@@ -1,7 +1,7 @@
 //! Runs the client against the dev server through a TURN server on the loopback interface.
 
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -224,12 +224,17 @@ fn a_relay_only_session_fails_once_its_relay_is_unreachable() {
 
 #[test]
 fn a_relay_moves_on_when_its_first_address_refuses() {
-    // localhost names 127.0.0.1 first and ::1 second, and only ::1 has the server.
+    // The relay tries localhost's 127.0.0.1 before its ::1, and only ::1 has the server.
     let Ok(listen) = UdpSocket::bind("[::1]:0") else {
         eprintln!("skipped: no IPv6 loopback");
         return;
     };
     let port = listen.local_addr().unwrap().port();
+    let names = ("localhost", port).to_socket_addrs().unwrap().collect::<Vec<_>>();
+    if !names.iter().any(SocketAddr::is_ipv4) || !names.iter().any(SocketAddr::is_ipv6) {
+        eprintln!("skipped: localhost does not resolve to both families here ({names:?})");
+        return;
+    }
     assert!(
         UdpSocket::bind(("127.0.0.1", port)).is_ok(),
         "port {port} is taken on 127.0.0.1"

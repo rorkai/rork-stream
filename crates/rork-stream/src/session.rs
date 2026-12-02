@@ -921,8 +921,8 @@ fn ipv4_candidates(sdp: &str) -> Vec<RemoteV4> {
         if component.parse::<u16>() != Ok(1) || !transport.eq_ignore_ascii_case("udp") {
             continue;
         }
-        let Ok(ip) = address.parse() else { continue };
-        if !out.iter().any(|r| r.fields == fields) {
+        let Ok(ip) = address.parse::<Ipv4Addr>() else { continue };
+        if !ip.is_unspecified() && !out.iter().any(|r| r.fields == fields) {
             out.push(RemoteV4 { fields, ip });
         }
     }
