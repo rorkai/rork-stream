@@ -121,13 +121,17 @@ simulator over loopback:
 
 | What | 30 fps | 60 fps |
 |---|---|---|
-| Connect tap to the first decoded frame handed to the display layer, 5 cold launches | 65–76 ms | 69–75 ms |
-| Of which the HTTP request with the offer and answer | 38–48 ms | 41–46 ms |
+| DTLS connected to the first decoded frame handed to the display layer | 17–28 ms | 17–31 ms |
+| Connect tap to that frame, including the HTTP offer and answer | 103–262 ms | 141–289 ms |
 | Frames decoded and handed to the display layer | 30.0 fps | 60.1 fps |
-| Average decode time per run | 1.7–2.0 ms | 1.6–2.0 ms |
-| Demo app CPU over 30 s, as one core's share | 18% | 29% |
-| Library CPU alone, in a macOS process receiving the same clip for 8 s | 2.8–3.5% | 3.9–4.3% |
-| Touch echo round trip, 92 of 92 messages in each run | 1–2 ms p50, 3–4 ms p95 | 1 ms p50, 2 ms p95 |
+| Average decode time per run | 2.0–2.3 ms | 1.7–2.0 ms |
+| Demo app CPU over 30 s, as one core's share | 22–23% | 33% |
+| Library CPU alone, in a macOS process receiving the same clip for 8 s | 3.1–3.2% | 4.2–4.4% |
+| Touch echo round trip, 92 of 92 messages in each run | 2–4 ms p50, 7–35 ms p95 | 1–3 ms p50, 3–38 ms p95 |
+
+The Mac ran other heavy work during these runs, at a load average of 8 to 14, which slows the
+HTTP exchange with the local server most. Twelve cold launches alternated between the two rates,
+so both saw the same load.
 
 | What | Size |
 |---|---|
