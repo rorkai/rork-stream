@@ -213,7 +213,7 @@ struct Setup {
     answered: bool,
     // The answer's IPv4 UDP candidates, which an IPv6-only network reaches only through NAT64.
     remote_v4: Vec<RemoteV4>,
-    remote_ufrag: Option<String>,
+    remote_ufrags: Vec<String>,
     video: Option<Mid>,
     channels: Vec<ChannelId>,
 }
@@ -264,7 +264,7 @@ impl Session {
                 pending: None,
                 answered: false,
                 remote_v4: Vec::new(),
-                remote_ufrag: None,
+                remote_ufrags: Vec::new(),
                 video: None,
                 channels: Vec::new(),
             }))),
@@ -396,7 +396,7 @@ impl Session {
                 .map_err(|e| Error::Sdp(e.to_string()))?;
             setup.answered = true;
             setup.remote_v4 = ipv4_candidates(sdp);
-            setup.remote_ufrag = ice_ufrag(sdp);
+            setup.remote_ufrags = ice_ufrags(sdp);
             Ok(())
         })
     }
@@ -554,8 +554,8 @@ struct Loop {
     addresses: Vec<SocketAddr>,
     relays: Vec<Relay>,
     remote_v4: Vec<RemoteV4>,
-    // The peer's ICE username fragment, which an answer to a restart must change.
-    remote_ufrag: Option<String>,
+    // The peer's ICE username fragments, which an answer to a restart must change.
+    remote_ufrags: Vec<String>,
     // The relayed candidate each relay added, withdrawn from ICE when the relay fails.
     relayed: Vec<Option<Candidate>>,
     deliveries: VecDeque<(usize, Delivery)>,
@@ -605,7 +605,7 @@ impl Loop {
             relayed: vec![None; relays.len()],
             rtc: setup.rtc,
             remote_v4: setup.remote_v4,
-            remote_ufrag: setup.remote_ufrag,
+            remote_ufrags: setup.remote_ufrags,
             sockets: setup.sockets,
             addresses,
             relays,
@@ -836,22 +836,39 @@ impl Loop {
 
     /// Takes the answer to the restart offer. str0m drops the old candidates as it takes it, so
     /// the session binds new sockets on the host's addresses as they are now and allocates on
-    /// every TURN server again.
+    /// every TURN server again. Without an address or a TURN server it keeps the old path and
+    /// the offer, so the answer can be applied again once the network is back.
     fn finish_restart(&mut self, sdp: &str) -> Result<(), Error> {
-        if self.restart.is_none() {
+        let Some((_, relay_only)) = self.restart else {
             return Err(Error::State("there is no restart offer to answer"));
-        }
+        };
         let answer = SdpAnswer::from_sdp_string(sdp).map_err(|e| Error::Sdp(e.to_string()))?;
-        let ufrag = ice_ufrag(sdp);
-        if ufrag.is_none() || ufrag == self.remote_ufrag {
+        let ufrags = ice_ufrags(sdp);
+        if ufrags.is_empty() || ufrags == self.remote_ufrags {
             return Err(Error::Sdp("the answer does not restart ICE".into()));
         }
-        let (pending, relay_only) = self.restart.take().expect("checked above");
+        let addresses = if relay_only {
+            Vec::new()
+        } else {
+            net::local_addresses(self.interfaces).unwrap_or_default()
+        };
+        let fresh = addresses
+            .into_iter()
+            .filter_map(|ip| {
+                let socket = net::bind(ip).ok()?;
+                let address = socket.local_addr().ok()?;
+                Some((socket, address))
+            })
+            .collect::<Vec<_>>();
+        if fresh.is_empty() && !self.has_relays() {
+            return Err(Error::NoAddress);
+        }
+        let (pending, _) = self.restart.take().expect("checked above");
         self.rtc
             .sdp_api()
             .accept_answer(pending, answer)
             .map_err(|e| Error::Sdp(e.to_string()))?;
-        self.remote_ufrag = ufrag;
+        self.remote_ufrags = ufrags;
         self.generation += 1;
         let now = Instant::now();
         for socket in &mut self.sockets {
@@ -859,14 +876,7 @@ impl Loop {
         }
         self.sockets.clear();
         self.addresses.clear();
-        let addresses = if relay_only {
-            Vec::new()
-        } else {
-            net::local_addresses(self.interfaces).unwrap_or_default()
-        };
-        for ip in addresses {
-            let Ok(mut socket) = net::bind(ip) else { continue };
-            let Ok(address) = socket.local_addr() else { continue };
+        for (mut socket, address) in fresh {
             let token = Token(self.sockets.len());
             if self
                 .poll
@@ -1055,11 +1065,16 @@ impl Loop {
     }
 }
 
-/// The ICE username fragment of an SDP (RFC 8839 section 5.4).
-fn ice_ufrag(sdp: &str) -> Option<String> {
-    sdp.lines()
-        .find_map(|line| line.trim().strip_prefix("a=ice-ufrag:"))
+/// The ICE username fragments of an SDP, at session and media level (RFC 8839 section 5.4).
+fn ice_ufrags(sdp: &str) -> Vec<String> {
+    let mut ufrags = sdp
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("a=ice-ufrag:"))
         .map(str::to_owned)
+        .collect::<Vec<_>>();
+    ufrags.sort();
+    ufrags.dedup();
+    ufrags
 }
 
 /// A relay for every `turn:` and `turns:` server, each polled under its own token.

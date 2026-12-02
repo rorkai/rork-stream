@@ -9,7 +9,7 @@
 //! does on a change of network.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -154,6 +154,10 @@ fn host_addresses() -> Vec<std::net::IpAddr> {
     addresses
 }
 
+/// How long one signaling request may take, so a request lost with the old network cannot hold
+/// the run past its end.
+const SIGNALING_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Splits a plain `http://` URL into its authority and path.
 fn split(url: &str) -> (&str, String) {
     let rest = url.strip_prefix("http://").expect("an http:// URL");
@@ -174,7 +178,15 @@ fn resolve(url: &str, location: &str) -> String {
 /// `http://` URL.
 fn exchange(method: &str, status: &str, url: &str, offer: &str) -> (String, Option<String>) {
     let (authority, path) = split(url);
-    let mut stream = TcpStream::connect(authority).expect("connect to the offer URL");
+    let address = authority
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut a| a.next())
+        .expect("an address for the offer URL");
+    let mut stream = TcpStream::connect_timeout(&address, SIGNALING_TIMEOUT).expect("connect to the offer URL");
+    stream
+        .set_read_timeout(Some(SIGNALING_TIMEOUT))
+        .expect("a read timeout");
     write!(
         stream,
         "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{offer}",

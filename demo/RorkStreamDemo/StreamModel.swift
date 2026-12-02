@@ -84,7 +84,9 @@ final class StreamModel {
             guard let response = response as? HTTPURLResponse, response.statusCode == 201 else {
                 throw URLError(.badServerResponse)
             }
-            let location = response.value(forHTTPHeaderField: "Location").flatMap { URL(string: $0, relativeTo: url) }
+            let location = response.value(forHTTPHeaderField: "Location").flatMap {
+                URL(string: $0, relativeTo: response.url ?? url)
+            }
             metrics.exchange = ContinuousClock.now - posted
             try session.applyAnswer(String(decoding: body, as: UTF8.self))
             let receiver = Receiver(model: self, session: session, attempt: id)
@@ -157,6 +159,7 @@ final class StreamModel {
                 guard id == attempt else { return }
                 do {
                     try await restartOnce(session, at: sessionURL, attempt: id)
+                    guard id == attempt else { return }
                     lastRestart = .now
                     break
                 } catch RestartError.sessionGone {
