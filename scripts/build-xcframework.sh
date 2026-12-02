@@ -1,0 +1,44 @@
+#!/bin/sh
+# Builds the Rust library for iOS devices and the Apple silicon simulator and packs it with its
+# C header into build/RorkStreamFFI.xcframework, which Package.swift links.
+#
+# Needs Xcode, rustup and the two targets:
+#   rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+out="$root/build"
+target_dir="${CARGO_TARGET_DIR:-$root/target}"
+export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
+
+# The Apple crypto backend compiles a small Swift bridge with whatever `swiftc` is first on PATH.
+# A toolchain that is not Xcode's lacks the iOS SDK's modules, so pin Xcode's through xcrun.
+shim=$(mktemp -d)
+trap 'rm -rf "$shim"' EXIT
+printf '#!/bin/sh\nexec xcrun swiftc "$@"\n' > "$shim/swiftc"
+chmod +x "$shim/swiftc"
+export PATH="$shim:$PATH"
+
+targets="aarch64-apple-ios aarch64-apple-ios-sim"
+for target in $targets; do
+    cargo build --manifest-path "$root/Cargo.toml" --release -p rork-stream --target "$target"
+done
+
+rm -rf "$out/RorkStreamFFI.xcframework" "$out/headers"
+mkdir -p "$out/headers"
+cp "$root/crates/rork-stream/include/rork_stream.h" "$out/headers/"
+cat > "$out/headers/module.modulemap" <<'MAP'
+module RorkStreamFFI {
+    header "rork_stream.h"
+    link "rork_stream"
+    link framework "Security"
+    export *
+}
+MAP
+
+set --
+for target in $targets; do
+    set -- "$@" -library "$target_dir/$target/release/librork_stream.a" -headers "$out/headers"
+done
+xcodebuild -create-xcframework "$@" -output "$out/RorkStreamFFI.xcframework"
+echo "built $out/RorkStreamFFI.xcframework"

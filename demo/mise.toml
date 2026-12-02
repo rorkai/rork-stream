@@ -1,0 +1,5 @@
+[tools]
+tuist = "4.214.1"
+
+[env]
+TUIST_STATS_OPT_OUT = "1"

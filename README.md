@@ -1,0 +1,195 @@
+# rork-stream
+
+A receive-only WebRTC client for iOS, written in Rust on [str0m](https://github.com/algesten/str0m).
+
+It offers a receive-only H.264 video section, an optional audio section and any number of SCTP
+data channels. Then it runs full ICE over UDP as the controlling agent, finishes DTLS-SRTP, and
+hands each complete H.264 access unit to the caller. The caller owns signaling: it carries the
+offer to the sender and brings back the answer by whatever means the sender speaks.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `crates/rork-stream` | The client library, as a Rust API and a C ABI (`include/rork_stream.h`) |
+| `crates/rork-stream-dev-server` | A local server for development and tests: an ICE-lite peer that loops an H.264 file and echoes data channel messages |
+| `Package.swift`, `swift/` | `RorkStream`, the Swift package: the session, a VideoToolbox decoder and a display view |
+| `scripts/build-xcframework.sh` | Builds the library from source into `build/RorkStreamFFI.xcframework` |
+| `scripts/release.sh` | Publishes a release whose prebuilt xcframework SwiftPM downloads |
+| `demo/` | `RorkStreamDemo`, an iOS app that connects to the dev server, shows the video and measures touch round trips |
+
+## Crypto backend
+
+On Apple platforms the library uses str0m's `apple-crypto` backend. It runs DTLS 1.2 and 1.3
+through [dimpl](https://crates.io/crates/dimpl), and SRTP, on CryptoKit, CommonCrypto and the
+Security framework. Elsewhere, such as on a Linux test runner, it uses `rust-crypto`.
+
+The Apple backend ships no cryptographic code of its own, so the app's binary holds no
+copy of BoringSSL, OpenSSL or AWS-LC to sign, declare and keep patched. It builds from source
+with Xcode alone, without the C and assembly toolchain that `aws-lc-rs` and `openssl` need.
+`rust-crypto` would build for iOS too. With dimpl 0.9 it also enables certificate generation
+through `rcgen`, which pulls in `aws-lc-rs` (seen with `cargo tree` on 2026-12-01).
+
+## Use from Rust
+
+```rust
+let session = Session::new(Config::default());
+session.add_video()?;
+let input = session.add_channel("input", false, Some(0))?;
+let offer = session.create_offer()?;
+let answer = your_signaling(offer)?;
+session.apply_answer(&answer)?;
+session.start(Box::new(handler))?;
+```
+
+`start` returns before ICE, DTLS and SCTP are up. Send on a channel once the handler's
+`channel_open` has reported it, because a message sent earlier is dropped.
+
+After a gap in the RTP sequence, the session holds frames back until the next key frame and
+sends a picture loss indication (RFC 4585) at most every 300 ms. So every access unit it hands
+over decodes.
+
+## Use from Swift
+
+Add the package to `Package.swift`, or by its URL in Xcode, and depend on the `RorkStream`
+product:
+
+```swift
+.package(url: "https://github.com/rorkai/rork-stream", from: "0.1.0"),
+```
+
+Each release ships the Rust library prebuilt, as `RorkStreamFFI.xcframework.zip` on its GitHub
+release, and SwiftPM downloads it and checks its checksum. Use it like this:
+
+```swift
+let session = StreamSession()
+try session.addVideo()
+let input = try session.addChannel(label: "input", ordered: false, maxRetransmits: 0)
+let answer = try await yourSignaling(try session.createOffer())
+try session.applyAnswer(answer)
+try session.start(delegate: receiver)
+```
+
+The delegate is called on the session's thread. Hand each `AccessUnit` to `H264Decoder`, which
+decodes it with a `VTDecompressionSession` and returns a sample buffer marked for immediate
+display. Enqueue that buffer on a `StreamVideoView`, which is backed by an
+`AVSampleBufferDisplayLayer`. When decoding falls more than eight frames behind, the decoder
+drops frames up to the next key frame and calls its `keyframeNeeded` closure, which can call
+`requestKeyframe()` on the session.
+
+The package needs iOS 17 and runs on devices and Apple silicon simulators. It carries a privacy
+manifest, `PrivacyInfo.xcprivacy`, that declares no tracking and no collected data.
+
+### Build from source
+
+On a branch, or in a checkout where `scripts/build-xcframework.sh` has run, the package links
+`build/RorkStreamFFI.xcframework` instead of downloading it. No binary is checked in.
+
+```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+scripts/build-xcframework.sh
+```
+
+Then add the checkout by path. If Xcode resolved the package before the build, reset its package
+caches so it reads the manifest again.
+
+### Release
+
+The Release workflow, run by hand with a version, calls `scripts/release.sh`. The script builds
+and zips the xcframework, writes the version and the zip's checksum into `Package.swift` in a
+commit of its own, tags that commit, and uploads the zip to the GitHub release. The tag has to
+hold the checksum of its own asset, so the script makes the tag rather than reacting to one.
+
+The workflow does not sign the xcframework, because the repository holds no signing identity.
+To sign a release, run the script on a Mac whose keychain has an Apple Distribution identity:
+
+```sh
+SIGNING_IDENTITY="Apple Distribution: Example (TEAMID)" scripts/release.sh 1.2.3
+```
+
+## Test
+
+```sh
+cargo test
+```
+
+`crates/rork-stream/tests/streaming.rs` connects the client to the dev server over
+127.0.0.1. It checks that 30 KB frames arrive whole and in order and that a data channel
+message comes back.
+
+## Demo
+
+Build the library and the test clips, then start the dev server and leave it running:
+
+```sh
+scripts/build-xcframework.sh
+scripts/make-test-video.sh            # needs ffmpeg with libx264
+cargo run --release -p rork-stream-dev-server -- --fps 30 build/sample-30fps.h264
+```
+
+`make-test-video.sh` renders a sample scene from `scripts/test-video`, a list that scrolls while
+two shapes cross it, as a 720×1566 portrait clip at 30 and 60 fps. An H.264 file carries no frame
+rate, so the dev server's `--fps` sets the pace and should match the clip.
+
+In a second terminal, generate the demo project with [Tuist](https://tuist.dev), which
+[mise](https://mise.jdx.dev) installs at the version `demo/mise.toml` and `demo/mise.lock` pin, and open it:
+
+```sh
+cd demo && mise install && mise exec -- tuist generate
+```
+
+Run `RorkStreamDemo` on a simulator and tap Connect. The simulator reaches the dev server on the
+Mac at 127.0.0.1. The app posts its offer to `/offer` and shows the video. Each touch goes out on
+an unreliable data channel and comes back as an echo, which gives a round trip time. The launch
+arguments `-connect <URL> -touches YES -report-after <seconds>` run the session unattended and
+print its numbers as one `METRICS` line.
+
+## Measured
+
+On 2026-12-02, with Xcode 27.2 on an M5 Max, the sample clips at 2 Mbit/s, and the iOS 26.5
+simulator over loopback:
+
+| What | 30 fps | 60 fps |
+|---|---|---|
+| DTLS connected to the first decoded frame handed to the display layer | 17–28 ms | 17–31 ms |
+| Connect tap to that frame, including the HTTP offer and answer | 103–262 ms | 141–289 ms |
+| Frames decoded and handed to the display layer | 30.0 fps | 60.1 fps |
+| Average decode time per run | 2.0–2.3 ms | 1.7–2.0 ms |
+| Demo app CPU over 30 s, as one core's share | 22–23% | 33% |
+| Library CPU alone, in a macOS process receiving the same clip for 8 s | 3.1–3.2% | 4.2–4.4% |
+| Touch echo round trip, 92 of 92 messages in each run | 2–4 ms p50, 7–35 ms p95 | 1–3 ms p50, 3–38 ms p95 |
+
+The Mac ran other heavy work during these runs, at a load average of 8 to 14, which slows the
+HTTP exchange with the local server most. Twelve cold launches alternated between the two rates,
+so both saw the same load.
+
+| What | Size |
+|---|---|
+| Added to the executable of a Release arm64 app, stripped | 3.05 MB |
+| Added to that app zipped | 1.35 MB |
+
+Nothing in the library holds the rate down. The session hands over every access unit as it
+completes, and the decoder and the view take each frame as it comes. The rate is the clip's and
+the dev server's. The offer allows H.264 up to level 5.2. str0m's default of 3.1 would tell a
+sender that honours it to stay near 24 fps at 720×1566.
+
+The sizes compare `demo/RorkStreamSizeLinked`, which calls every part of the package so the
+linker keeps all of it, with `demo/RorkStreamSizeEmpty`, which shows only text. Both are built
+with `xcodebuild -configuration Release -destination 'generic/platform=iOS'
+CODE_SIGNING_ALLOWED=NO`, their executables stripped with `strip -x` and their apps zipped with
+`zip -9`.
+
+The demo's CPU figure is the app's CPU time over 30 s of streaming, from `ps`. It includes
+decoding, which the simulator does in software inside the app (`H264SW.videocodec` is mapped
+into its process), and redrawing the numbers on screen. The library's own figure is `time` of a
+Rust process on macOS that ran a session against the dev server, with the Mac under other load
+at the time.
+
+## Not yet supported
+
+- **Relayed candidates.** str0m has no TURN client, so the session gathers host candidates only
+  and needs a sender reachable over UDP. `add_ice_server` stores servers for when it does.
+- **NAT64.** On an IPv6-only network an IPv4 sender candidate needs its synthesized IPv6 address
+  (RFC 6052), which the session does not derive yet.
+- **Trickle ICE** and ICE restarts.
+- **Audio playback.** Audio packets are received and dropped.

@@ -1,0 +1,25 @@
+[package]
+name = "rork-stream"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "A receive-only WebRTC client on str0m with a C ABI for Apple platforms"
+publish = false
+
+[lib]
+crate-type = ["lib", "staticlib"]
+
+[dependencies]
+if-addrs = "0.15"
+mio = { version = "1", features = ["os-poll", "net"] }
+
+# Apple platforms use the system's crypto (CryptoKit, CommonCrypto, Security), so the library
+# ships no crypto code of its own there. Elsewhere, such as a Linux test runner, pure Rust crypto.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+str0m = { version = "0.26", default-features = false, features = ["apple-crypto"] }
+
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
+
+[dev-dependencies]
+rork-stream-dev-server = { path = "../rork-stream-dev-server" }

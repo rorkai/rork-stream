@@ -1,0 +1,306 @@
+//! A local WebRTC server that plays the sending side, for developing and testing the client on one machine.
+//!
+//! It answers an offer as an ICE-lite peer (RFC 8445 section 2.5) with one host candidate,
+//! sends a looped H.264 file or synthetic access units at a fixed frame rate, jumps to the next
+//! key frame when the receiver asks for one, and echoes every data channel message back on the
+//! channel it came from. One viewer at a time: a new offer ends the previous session.
+
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use str0m::change::SdpOffer;
+use str0m::config::DtlsVersion;
+use str0m::format::Codec;
+use str0m::media::{Direction, MediaKind, MediaTime, Mid};
+use str0m::net::{Protocol, Receive};
+use str0m::{Candidate, Event, Input, Output, Rtc};
+
+/// One access unit in Annex B form.
+#[derive(Clone)]
+pub struct Frame {
+    /// The NAL units, each after a four-byte start code.
+    pub data: Arc<[u8]>,
+    /// Whether the access unit holds an IDR picture.
+    pub keyframe: bool,
+}
+
+/// The frames the sender loops over and the rate it sends them at.
+pub struct Video {
+    /// The frames in decoding order. The first one is a key frame.
+    pub frames: Vec<Frame>,
+    /// Frames per second.
+    pub fps: u32,
+}
+
+impl Video {
+    /// Splits an Annex B elementary stream into access units at its access unit delimiters
+    /// (NAL type 9), which the encoder must write (x264's `aud=1`). The delimiters are dropped.
+    pub fn from_annex_b(stream: &[u8], fps: u32) -> io::Result<Video> {
+        let mut frames = Vec::new();
+        let mut current: Vec<u8> = Vec::new();
+        let mut keyframe = false;
+        for nal in nal_units(stream) {
+            let kind = nal[0] & 0x1f;
+            if kind == 9 {
+                if !current.is_empty() {
+                    frames.push(Frame {
+                        data: std::mem::take(&mut current).into(),
+                        keyframe,
+                    });
+                }
+                keyframe = false;
+                continue;
+            }
+            keyframe |= kind == 5;
+            current.extend_from_slice(&[0, 0, 0, 1]);
+            current.extend_from_slice(nal);
+        }
+        if !current.is_empty() {
+            frames.push(Frame {
+                data: current.into(),
+                keyframe,
+            });
+        }
+        let first_key = frames
+            .iter()
+            .position(|f| f.keyframe)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the stream has no IDR picture"))?;
+        frames.drain(..first_key);
+        Ok(Video { frames, fps })
+    }
+
+    /// Frames that depacketize like H.264 but do not decode: a key frame every `gop` frames,
+    /// each about `size` bytes, so large ones span many RTP packets. After the NAL header, a byte
+    /// that reads as a slice starting at macroblock 0, then the frame's index, so a receiver can
+    /// check the order.
+    pub fn synthetic(count: usize, gop: usize, size: usize, fps: u32) -> Video {
+        let frames = (0..count)
+            .map(|i| {
+                let keyframe = i % gop == 0;
+                let mut data = vec![0, 0, 0, 1, if keyframe { 0x65 } else { 0x41 }, 0x80, i as u8];
+                data.extend((0..size).map(|j| (j % 251) as u8 | 1));
+                Frame {
+                    data: data.into(),
+                    keyframe,
+                }
+            })
+            .collect();
+        Video { frames, fps }
+    }
+}
+
+fn nal_units(stream: &[u8]) -> Vec<&[u8]> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= stream.len() {
+        if stream[i] == 0 && stream[i + 1] == 0 && stream[i + 2] == 1 {
+            starts.push(i + 3);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    starts
+        .iter()
+        .enumerate()
+        .map(|(n, &start)| {
+            let mut end = starts.get(n + 1).map_or(stream.len(), |next| next - 3);
+            while end > start && stream[end - 1] == 0 {
+                end -= 1;
+            }
+            &stream[start..end]
+        })
+        .filter(|nal| !nal.is_empty())
+        .collect()
+}
+
+/// The largest offer the sender reads. A browser's offer with a few media sections is under 10 KB.
+const MAX_OFFER_BYTES: usize = 64 * 1024;
+
+/// Answers offers and runs one session at a time.
+pub struct Sender {
+    video: Arc<Video>,
+    ip: IpAddr,
+    current: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+impl Sender {
+    /// A sender whose sessions bind and advertise `ip`.
+    pub fn new(video: Video, ip: IpAddr) -> Arc<Sender> {
+        Arc::new(Sender {
+            video: Arc::new(video),
+            ip,
+            current: Mutex::new(None),
+        })
+    }
+
+    /// Answers `offer`, ends the previous session and starts a new one on its own thread.
+    pub fn answer(&self, offer: &str) -> io::Result<String> {
+        let offer = SdpOffer::from_sdp_string(offer).map_err(invalid)?;
+        let mut rtc = Rtc::builder()
+            .set_ice_lite(true)
+            .clear_codecs()
+            .enable_h264(true)
+            .enable_opus(true, false)
+            .set_dtls_version(DtlsVersion::Auto)
+            .build(Instant::now());
+        let socket = UdpSocket::bind(SocketAddr::new(self.ip, 0))?;
+        let local = socket.local_addr()?;
+        rtc.add_local_candidate(Candidate::host(local, "udp").map_err(invalid)?);
+        let answer = rtc.sdp_api().accept_offer(offer).map_err(invalid)?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Some(previous) = self.current.lock().unwrap().replace(stop.clone()) {
+            previous.store(true, Ordering::Relaxed);
+        }
+        let video = self.video.clone();
+        std::thread::Builder::new()
+            .name("sender-session".into())
+            .spawn(move || run(rtc, socket, local, &video, &stop))?;
+        Ok(answer.to_sdp_string())
+    }
+
+    /// Serves `POST /offer` with an SDP offer as the body and answers `201 Created` with the SDP
+    /// answer, in the manner of WHEP (RFC 9725) without its resource URL.
+    pub fn serve(self: Arc<Self>, listener: TcpListener) {
+        for stream in listener.incoming().flatten() {
+            let sender = self.clone();
+            std::thread::spawn(move || {
+                let _ = sender.handle(stream);
+            });
+        }
+    }
+
+    fn handle(&self, stream: TcpStream) -> io::Result<()> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line)?;
+        let mut length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line)?;
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut stream = stream;
+        if !request_line.starts_with("POST /offer ") {
+            return respond(&mut stream, "404 Not Found", "text/plain", "not found\n");
+        }
+        if length > MAX_OFFER_BYTES {
+            return respond(&mut stream, "413 Content Too Large", "text/plain", "offer too large\n");
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body)?;
+        match self.answer(&String::from_utf8_lossy(&body)) {
+            Ok(answer) => respond(&mut stream, "201 Created", "application/sdp", &answer),
+            Err(e) => respond(&mut stream, "400 Bad Request", "text/plain", &format!("{e}\n")),
+        }
+    }
+}
+
+fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &str) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn invalid(e: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
+}
+
+fn run(mut rtc: Rtc, socket: UdpSocket, local: SocketAddr, video: &Video, stop: &AtomicBool) {
+    let interval = Duration::from_secs(1) / video.fps;
+    let mut buf = vec![0u8; 2048];
+    let mut mid: Option<Mid> = None;
+    let mut next_frame: Option<Instant> = None;
+    let mut index = 0usize;
+    let mut sent = 0u64;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            rtc.disconnect();
+        }
+        let deadline = loop {
+            match rtc.poll_output() {
+                Ok(Output::Timeout(t)) => break t,
+                Ok(Output::Transmit(t)) => {
+                    let _ = socket.send_to(&t.contents, t.destination);
+                }
+                Ok(Output::Event(event)) => match event {
+                    Event::MediaAdded(m) if m.kind == MediaKind::Video && m.direction == Direction::SendOnly => {
+                        mid = Some(m.mid)
+                    }
+                    Event::Connected => next_frame = Some(Instant::now()),
+                    Event::KeyframeRequest(_) => index = next_key(video, index),
+                    Event::ChannelData(data) => {
+                        if let Some(mut channel) = rtc.channel(data.id) {
+                            let _ = channel.write(data.binary, &data.data);
+                        }
+                    }
+                    _ => {}
+                },
+                Err(_) => return,
+            }
+        };
+        if !rtc.is_alive() {
+            return;
+        }
+
+        let now = Instant::now();
+        if let (Some(due), Some(mid)) = (next_frame, mid)
+            && now >= due
+        {
+            let frame = &video.frames[index % video.frames.len()];
+            if let Some(writer) = rtc.writer(mid) {
+                let pt = writer
+                    .payload_params()
+                    .find(|p| p.spec().codec == Codec::H264)
+                    .map(|p| p.pt());
+                if let Some(pt) = pt {
+                    let time = MediaTime::from_90khz(sent * 90_000 / video.fps as u64);
+                    let _ = writer.write(pt, now, time, frame.data.clone());
+                }
+            }
+            index = (index + 1) % video.frames.len();
+            sent += 1;
+            next_frame = Some(due + interval);
+            continue;
+        }
+
+        let mut wake = deadline.min(now + Duration::from_millis(50));
+        if let Some(due) = next_frame {
+            wake = wake.min(due);
+        }
+        let timeout = wake.saturating_duration_since(now).max(Duration::from_millis(1));
+        let _ = socket.set_read_timeout(Some(timeout));
+        match socket.recv_from(&mut buf) {
+            Ok((n, source)) => {
+                if let Ok(receive) = Receive::new(Protocol::Udp, source, local, &buf[..n]) {
+                    let _ = rtc.handle_input(Input::Receive(Instant::now(), receive));
+                }
+            }
+            Err(_) => {
+                let _ = rtc.handle_input(Input::Timeout(Instant::now()));
+            }
+        }
+    }
+}
+
+fn next_key(video: &Video, from: usize) -> usize {
+    let n = video.frames.len();
+    (0..n)
+        .map(|k| (from + k) % n)
+        .find(|&i| video.frames[i].keyframe)
+        .unwrap_or(0)
+}
