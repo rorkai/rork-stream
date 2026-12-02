@@ -7,7 +7,7 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mio::net::{TcpStream, UdpSocket};
 use mio::{Interest, Registry, Token};
@@ -24,6 +24,10 @@ use turn_client_proto::udp::TurnClientUdp;
 use crate::session::IceServer;
 
 const MAX_OUTGOING: usize = 256 * 1024;
+
+// How long a relay may take from the start of the session to its allocation, lookup and
+// connect included, before it counts as failed.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 turn_client_proto::impl_client!(Client, (Udp, TurnClientUdp), (Tcp, TurnClientTcp));
 
@@ -124,6 +128,7 @@ pub(crate) struct Relay {
     pub relayed: Option<SocketAddr>,
     pub failed: bool,
     wait: Option<Instant>,
+    give_up: Option<Instant>,
 }
 
 impl Relay {
@@ -145,12 +150,16 @@ impl Relay {
             relayed: None,
             failed: false,
             wait: None,
+            give_up: Some(base + SETUP_TIMEOUT),
         }
     }
 
     /// When the relay next needs [`Relay::timeout`].
     pub fn deadline(&self) -> Option<Instant> {
-        if self.failed { None } else { self.wait }
+        if self.failed {
+            return None;
+        }
+        [self.wait, self.give_up].into_iter().flatten().min()
     }
 
     /// Opens the socket to the server's address, once a lookup found it.
@@ -245,6 +254,9 @@ impl Relay {
 
     /// Lets the client retransmit, refresh and expire, at the time [`Relay::deadline`] named.
     pub fn timeout(&mut self, now: Instant, out: &mut Vec<Delivery>) {
+        if self.give_up.is_some_and(|at| at <= now) {
+            return self.fail();
+        }
         if self.client.is_some() {
             self.pump(now, out);
         }
@@ -370,6 +382,7 @@ impl Relay {
             match event {
                 TurnEvent::AllocationCreated(_, relayed) => {
                     self.relayed = Some(relayed);
+                    self.give_up = None;
                     out.push(Delivery::Allocated { relayed, local });
                 }
                 TurnEvent::AllocationCreateFailed(_) => failed = true,

@@ -490,6 +490,8 @@ struct Loop {
     // The relayed candidate each relay added, withdrawn from ICE when the relay fails.
     relayed: Vec<Option<Candidate>>,
     deliveries: VecDeque<(usize, Delivery)>,
+    // The path of the last packet handed to str0m, which is where the media it accepts came from.
+    input_path: Option<Path>,
     path: Option<Path>,
     poll: Poll,
     inbox: mpsc::Receiver<Command>,
@@ -522,6 +524,7 @@ impl Loop {
             addresses,
             relays,
             deliveries: VecDeque::new(),
+            input_path: None,
             path: None,
             poll,
             inbox,
@@ -535,6 +538,13 @@ impl Loop {
     }
 
     fn run(&mut self, handler: &mut dyn Handler) {
+        self.serve(handler);
+        for relay in &mut self.relays {
+            relay.close(Instant::now());
+        }
+    }
+
+    fn serve(&mut self, handler: &mut dyn Handler) {
         self.set_state(handler, State::Checking);
         let mut events = Events::with_capacity(16);
         let mut ready = Vec::new();
@@ -599,9 +609,7 @@ impl Loop {
                     let Ok(receive) = Receive::new(Protocol::Udp, source, self.addresses[i], &buf[..n]) else {
                         continue;
                     };
-                    if is_media(&buf[..n]) {
-                        self.arrived_over(Path::Direct, handler);
-                    }
+                    self.input_path = Some(Path::Direct);
                     let _ = self.rtc.handle_input(Input::Receive(Instant::now(), receive));
                     let Some(next) = self.drain(handler) else {
                         return self.set_state(handler, State::Closed);
@@ -650,9 +658,6 @@ impl Loop {
                 let _ = self.rtc.handle_input(Input::Timeout(Instant::now()));
             }
         }
-        for relay in &mut self.relays {
-            relay.close(Instant::now());
-        }
         self.set_state(handler, State::Closed);
     }
 
@@ -677,7 +682,7 @@ impl Loop {
     }
 
     /// Hands one thing a relay delivered to str0m, a new relayed candidate or a peer's packet.
-    fn deliver(&mut self, relay: usize, delivery: Delivery, handler: &mut dyn Handler) {
+    fn deliver(&mut self, relay: usize, delivery: Delivery) {
         match delivery {
             Delivery::Allocated { relayed, local } => {
                 if let Ok(candidate) = Candidate::relayed(relayed, local, "udp") {
@@ -685,10 +690,7 @@ impl Loop {
                 }
             }
             Delivery::Data { peer, data } => {
-                if is_media(&data) {
-                    let transport = self.relays[relay].url.transport;
-                    self.arrived_over(Path::Relay(transport), handler);
-                }
+                self.input_path = Some(Path::Relay(self.relays[relay].url.transport));
                 if let Ok(receive) = Receive::new(Protocol::Udp, peer, relayed_address(&self.relays[relay]), &data) {
                     let _ = self.rtc.handle_input(Input::Receive(Instant::now(), receive));
                 }
@@ -701,7 +703,10 @@ impl Loop {
         self.sockets.is_empty() && self.relays.iter().all(|r| r.failed)
     }
 
-    fn arrived_over(&mut self, path: Path, handler: &mut dyn Handler) {
+    /// Reports the path of the input str0m just accepted media or channel data from, once per
+    /// change of path.
+    fn arrived_over(&mut self, handler: &mut dyn Handler) {
+        let Some(path) = self.input_path else { return };
         if self.path != Some(path) {
             self.path = Some(path);
             handler.path(path);
@@ -720,7 +725,7 @@ impl Loop {
                 continue;
             }
             match self.deliveries.pop_front() {
-                Some((relay, delivery)) => self.deliver(relay, delivery, handler),
+                Some((relay, delivery)) => self.deliver(relay, delivery),
                 None => {
                     let relays = self.relays.iter().filter_map(Relay::deadline);
                     return Some(relays.fold(deadline, Instant::min));
@@ -769,6 +774,7 @@ impl Loop {
                 self.set_state(handler, State::Connected)
             }
             Event::MediaData(data) if Some(data.mid) == self.video => {
+                self.arrived_over(handler);
                 let keyframe = data.is_keyframe();
                 if !data.contiguous {
                     self.awaiting_keyframe = true;
@@ -792,6 +798,7 @@ impl Loop {
                 }
             }
             Event::ChannelData(data) => {
+                self.arrived_over(handler);
                 if let Some(index) = self.channels.iter().position(|c| *c == data.id) {
                     handler.channel_data(index, &data.data, data.binary);
                 }
@@ -834,14 +841,6 @@ impl Loop {
 /// expects them.
 fn relayed_address(relay: &Relay) -> SocketAddr {
     relay.relayed.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)))
-}
-
-/// Whether a packet is DTLS, SRTP or SRTCP rather than an ICE check, by its first byte (RFC 7983
-/// section 7). Only media and its handshake show which path the selected pair uses.
-fn is_media(packet: &[u8]) -> bool {
-    packet
-        .first()
-        .is_some_and(|b| (20..=63).contains(b) || (128..=191).contains(b))
 }
 
 /// Whether an access unit's first IDR slice starts at macroblock 0, so the picture is whole from

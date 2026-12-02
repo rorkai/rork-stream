@@ -83,7 +83,7 @@ fn main() {
 
     let ms = |at: Instant| at.duration_since(started).as_secs_f64() * 1000.0;
     let end = started + Duration::from_secs(seconds);
-    let (mut frames, mut first_frame, mut last_frame) = (0u32, None, None);
+    let (mut frames, mut first_frame) = (0u32, None);
     while let Ok((at, event)) = seen.recv_timeout(end.saturating_duration_since(Instant::now())) {
         match event {
             Seen::State(state) => println!("{:8.1} ms  state {state:?}", ms(at)),
@@ -91,7 +91,6 @@ fn main() {
             Seen::Frame => {
                 frames += 1;
                 first_frame.get_or_insert(at);
-                last_frame = Some(at);
             }
         }
         if Instant::now() >= end {
@@ -99,8 +98,9 @@ fn main() {
         }
     }
     session.stop();
-    let fps = match (first_frame, last_frame) {
-        (Some(first), Some(last)) if frames > 1 => f64::from(frames - 1) / last.duration_since(first).as_secs_f64(),
+    // Over the time from the first frame to the end, so a stream that stalls partway scores low.
+    let fps = match first_frame {
+        Some(first) if frames > 1 => f64::from(frames - 1) / end.duration_since(first).as_secs_f64(),
         _ => 0.0,
     };
     match first_frame {

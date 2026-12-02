@@ -6,8 +6,8 @@
 # Usage: scripts/net-lab/turn.sh [--keep]
 #
 # The sender advertises an address on a network the client cannot reach, so every case but the
-# first two needs the relay. The client then blocks UDP to the sender, or all UDP, with
-# iptables. With --keep the lab keeps running afterwards, with coturn on 127.0.0.1:3478 (UDP and
+# first two needs the relay. The client then blocks all its UDP with iptables in the cases that
+# name it. With --keep the lab keeps running afterwards, with coturn on 127.0.0.1:3478 (UDP and
 # TCP) and 127.0.0.1:443 (TLS), and the sender's offer URL on http://127.0.0.1:8080/offer, for
 # a run from the demo app. Its TLS certificate is for 127.0.0.1 and turn.test, issued by the CA
 # in scripts/net-lab/.state/certs/ca.pem, which a simulator trusts after
@@ -65,15 +65,12 @@ beside() {
     compose exec -T sender /lab/bin/receive http://127.0.0.1:8080/offer --seconds 5 "$@" 2>&1
 }
 
-# Runs the receiver on the client network after dropping some of its UDP.
+# Runs the receiver on the client network, after dropping all its UDP when $1 is all-udp.
 across() {
     block=$1
     shift
     compose --profile client run --rm -T client sh -ec "
-        case $block in
-            udp-to-sender) iptables -A OUTPUT -p udp -d 172.30.1.0/24 -j DROP ;;
-            all-udp) iptables -A OUTPUT -p udp -j DROP ;;
-        esac
+        [ $block != all-udp ] || iptables -A OUTPUT -p udp -j DROP
         /lab/bin/receive http://172.30.2.3:8080/offer --seconds 5 $*
     " 2>&1
 }
@@ -108,8 +105,8 @@ echo "== direct path open, UDP relay offered"
 check 'Direct' beside $udp
 echo "== direct path open, relay only"
 check 'Relay(Udp)' beside --relay-only $udp
-echo "== UDP to the sender blocked, UDP, TCP and TLS relays offered"
-check 'Relay(*)' across udp-to-sender $udp $tcp $tls
+echo "== the sender's address unreachable, UDP, TCP and TLS relays offered"
+check 'Relay(*)' across none $udp $tcp $tls
 echo "== all UDP blocked, UDP, TCP and TLS relays offered"
 check 'Relay(T*)' across all-udp $udp $tcp $tls
 echo "== all UDP blocked, TCP relay only"

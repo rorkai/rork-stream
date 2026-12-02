@@ -145,9 +145,9 @@ and checks that a relay-only session streams through it, that the direct path wi
 it works, and that a relay-only session fails when its relay is unreachable.
 
 `scripts/net-lab/turn.sh` runs the receiver through [coturn](https://github.com/coturn/coturn)
-in Docker, with UDP to the sender blocked and with all UDP blocked, and prints the path, the first
-frame and the frame rate of each case. It fails when a case takes another path than expected or
-streams below 55 fps.
+in Docker, with the sender's address unreachable and with all UDP blocked, and prints the path,
+the first frame and the frame rate of each case. It fails when a case takes another path than
+expected or streams below 55 fps.
 
 ## Demo
 
