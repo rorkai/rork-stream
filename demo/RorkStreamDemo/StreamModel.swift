@@ -233,9 +233,17 @@ final class StreamModel {
         status = .state(state)
         // ICE can report the old path as disconnected just after a restart, before the new
         // checks finish, and restarting again then would only start the checks over.
-        let settling = lastRestart.map { ContinuousClock.now - $0 < .seconds(2) } ?? false
-        if state == .disconnected, !settling {
+        // When the window ends the session is checked again, because it reports a state only
+        // when the state changes.
+        let left = lastRestart.map { .seconds(2) - (ContinuousClock.now - $0) } ?? .zero
+        if state == .disconnected, left <= .zero {
             restartICE(because: "disconnected", attempt: id)
+        } else if state == .disconnected {
+            Task {
+                try? await Task.sleep(for: left)
+                guard id == attempt, status == .state(.disconnected) else { return }
+                restartICE(because: "still disconnected", attempt: id)
+            }
         }
         if state == .connected, metrics.connectedAfter == nil {
             metrics.connectedAfter = ContinuousClock.now - started

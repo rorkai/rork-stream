@@ -213,7 +213,7 @@ struct Setup {
     answered: bool,
     // The answer's IPv4 UDP candidates, which an IPv6-only network reaches only through NAT64.
     remote_v4: Vec<RemoteV4>,
-    remote_ufrag: Option<String>,
+    remote_ufrags: Vec<String>,
     video: Option<Mid>,
     channels: Vec<ChannelId>,
 }
@@ -264,7 +264,7 @@ impl Session {
                 pending: None,
                 answered: false,
                 remote_v4: Vec::new(),
-                remote_ufrag: None,
+                remote_ufrags: Vec::new(),
                 video: None,
                 channels: Vec::new(),
             }))),
@@ -274,7 +274,8 @@ impl Session {
 
     /// Adds a TURN server, which the session allocates a relayed candidate on once it starts. A
     /// `stun:` server is kept but not used, because a server-reflexive candidate adds nothing for
-    /// a peer that answers checks from any address it sees.
+    /// a peer that answers checks from any address it sees. The list is fixed at
+    /// [`start`](Session::start), and ICE restarts use it as it was then.
     pub fn add_ice_server(&self, server: IceServer) {
         self.ice_servers.lock().unwrap().push(server);
     }
@@ -396,7 +397,7 @@ impl Session {
                 .map_err(|e| Error::Sdp(e.to_string()))?;
             setup.answered = true;
             setup.remote_v4 = ipv4_candidates(sdp);
-            setup.remote_ufrag = ice_ufrag(sdp);
+            setup.remote_ufrags = ice_ufrag(sdp).into_iter().collect();
             Ok(())
         })
     }
@@ -553,8 +554,8 @@ struct Loop {
     addresses: Vec<SocketAddr>,
     relays: Vec<Relay>,
     remote_v4: Vec<RemoteV4>,
-    // The peer's ICE username fragment, which an answer to a restart must change.
-    remote_ufrag: Option<String>,
+    // Every ICE username fragment the peer has used, which an answer to a restart must not reuse.
+    remote_ufrags: Vec<String>,
     // The relayed candidate each relay added, withdrawn from ICE when the relay fails.
     relayed: Vec<Option<Candidate>>,
     deliveries: VecDeque<(usize, Delivery)>,
@@ -603,7 +604,7 @@ impl Loop {
             relayed: vec![None; relays.len()],
             rtc: setup.rtc,
             remote_v4: setup.remote_v4,
-            remote_ufrag: setup.remote_ufrag,
+            remote_ufrags: setup.remote_ufrags,
             sockets: setup.sockets,
             addresses,
             relays,
@@ -857,10 +858,14 @@ impl Loop {
         if mids(sdp) != mids(&restart.offer) {
             return Err(Error::Sdp("the answer's media do not match the offer".into()));
         }
-        let ufrag = ice_ufrag(sdp);
-        if ufrag.is_none() || ufrag == self.remote_ufrag {
-            return Err(Error::Sdp("the answer does not restart ICE".into()));
+        if !sdp.lines().any(|line| line.trim().starts_with("a=group:BUNDLE ")) {
+            return Err(Error::Sdp("the answer has no BUNDLE group".into()));
         }
+        // RFC 8445 section 9 has a restart pick a ufrag the peer never used, so one seen before
+        // marks the answer to an earlier offer.
+        let Some(ufrag) = ice_ufrag(sdp).filter(|u| !self.remote_ufrags.contains(u)) else {
+            return Err(Error::Sdp("the answer does not restart ICE".into()));
+        };
         let addresses = if relay_only {
             Vec::new()
         } else {
@@ -882,7 +887,7 @@ impl Loop {
             .sdp_api()
             .accept_answer(restart.pending, answer)
             .map_err(|e| Error::Sdp(e.to_string()))?;
-        self.remote_ufrag = ufrag;
+        self.remote_ufrags.push(ufrag);
         self.generation += 1;
         let now = Instant::now();
         for socket in &mut self.sockets {
@@ -1086,22 +1091,28 @@ struct PendingRestart {
     relay_only: bool,
 }
 
-/// The ICE username fragment of an SDP's bundled transport, the first media section's own or
-/// else the session's (RFC 8839 section 5.4).
+/// The ICE username fragment of an SDP's bundled transport, from the media section the
+/// `BUNDLE` group names first, or the first one without a group, or else the session's (RFC
+/// 8839 section 5.4, RFC 9143 section 7.2).
 fn ice_ufrag(sdp: &str) -> Option<String> {
-    let (mut session, mut media, mut section) = (None, None, 0);
-    for line in sdp.lines().map(str::trim) {
-        if line.starts_with("m=") {
-            section += 1;
-        } else if let Some(ufrag) = line.strip_prefix("a=ice-ufrag:") {
-            match section {
-                0 => session = Some(ufrag.to_owned()),
-                1 => media = Some(ufrag.to_owned()),
-                _ => {}
-            }
-        }
+    let lines = sdp.lines().map(str::trim).collect::<Vec<_>>();
+    let tag = lines
+        .iter()
+        .find_map(|line| line.strip_prefix("a=group:BUNDLE "))
+        .and_then(|mids| mids.split_whitespace().next());
+    let mut sections = lines.split(|line| line.starts_with("m="));
+    let ufrag = |section: &[&str]| {
+        section
+            .iter()
+            .find_map(|line| line.strip_prefix("a=ice-ufrag:"))
+            .map(str::to_owned)
+    };
+    let session = sections.next().and_then(ufrag);
+    let mut media = sections.collect::<Vec<_>>();
+    if let Some(tag) = tag {
+        media.retain(|section| section.iter().any(|line| line.strip_prefix("a=mid:") == Some(tag)));
     }
-    media.or(session)
+    media.first().and_then(|section| ufrag(section)).or(session)
 }
 
 /// The media identifiers of an SDP, sorted.
@@ -1211,6 +1222,10 @@ mod tests {
         let overridden = "v=0\r\na=ice-ufrag:old\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=ice-ufrag:new\r\n\
                           m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:other\r\n";
         assert_eq!(ice_ufrag(overridden).as_deref(), Some("new"));
+        // The first section is rejected, so the group's tag is the second.
+        let tagged = "v=0\r\na=group:BUNDLE 1\r\nm=video 0 UDP/TLS/RTP/SAVPF 96\r\na=mid:0\r\n\
+                      m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\na=ice-ufrag:tagged\r\n";
+        assert_eq!(ice_ufrag(tagged).as_deref(), Some("tagged"));
         assert_eq!(ice_ufrag("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n"), None);
     }
 

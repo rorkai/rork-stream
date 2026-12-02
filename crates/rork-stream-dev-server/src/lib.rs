@@ -157,6 +157,7 @@ impl Sender {
 
     /// Answers `offer` like [`Sender::answer`] and returns the new session's number too.
     fn open(&self, offer: &str) -> io::Result<(u64, String)> {
+        let credentials = ufrags(offer);
         let offer = SdpOffer::from_sdp_string(offer).map_err(invalid)?;
         let mut rtc = Rtc::builder()
             .set_ice_lite(true)
@@ -184,7 +185,7 @@ impl Sender {
         let video = self.video.clone();
         std::thread::Builder::new()
             .name("sender-session".into())
-            .spawn(move || run(rtc, socket, local, &video, &stop, &inbox))?;
+            .spawn(move || run(rtc, socket, local, &video, &stop, &inbox, credentials))?;
         Ok((id, answer.to_sdp_string()))
     }
 
@@ -293,6 +294,18 @@ fn respond(stream: &mut TcpStream, status: &str, kind: &str, headers: &str, body
     )
 }
 
+/// The ICE username fragments an SDP names, sorted.
+fn ufrags(sdp: &str) -> Vec<String> {
+    let mut ufrags = sdp
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("a=ice-ufrag:"))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    ufrags.sort();
+    ufrags.dedup();
+    ufrags
+}
+
 fn invalid(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
 }
@@ -304,7 +317,13 @@ fn run(
     video: &Video,
     stop: &AtomicBool,
     restarts: &mpsc::Receiver<Restart>,
+    credentials: Vec<String>,
 ) {
+    // Every offer's ICE credentials so far, and the answer to the latest. A retry of the latest
+    // offer gets the same answer, and an earlier one is refused, since taking it would change
+    // the credentials under a viewer that has moved on.
+    let mut seen = vec![credentials];
+    let mut last_answer = None::<String>;
     let interval = Duration::from_secs(1) / video.fps;
     let mut buf = vec![0u8; 2048];
     let mut mid: Option<Mid> = None;
@@ -316,10 +335,20 @@ fn run(
             rtc.disconnect();
         }
         while let Ok((offer, reply)) = restarts.try_recv() {
-            let answer = SdpOffer::from_sdp_string(&offer)
-                .map_err(invalid)
-                .and_then(|offer| rtc.sdp_api().accept_offer(offer).map_err(invalid))
-                .map(|answer| answer.to_sdp_string());
+            let credentials = ufrags(&offer);
+            let answer = match (&last_answer, seen.iter().position(|c| *c == credentials)) {
+                (Some(answer), Some(i)) if i == seen.len() - 1 => Ok(answer.clone()),
+                (_, Some(_)) => Err(invalid("the offer does not restart ICE or was superseded")),
+                (_, None) => SdpOffer::from_sdp_string(&offer)
+                    .map_err(invalid)
+                    .and_then(|offer| rtc.sdp_api().accept_offer(offer).map_err(invalid))
+                    .map(|answer| {
+                        seen.push(credentials);
+                        let answer = answer.to_sdp_string();
+                        last_answer = Some(answer.clone());
+                        answer
+                    }),
+            };
             let _ = reply.send(answer);
         }
         let deadline = loop {
