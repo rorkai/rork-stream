@@ -1022,8 +1022,15 @@ version = "0.1.0"
 dependencies = [
  "if-addrs",
  "mio",
- "str0m",
  "rork-stream-dev-server",
+ "str0m",
+]
+
+[[package]]
+name = "rork-stream-dev-server"
+version = "0.1.0"
+dependencies = [
+ "str0m",
 ]
 
 [[package]]
@@ -1347,13 +1354,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "rork-stream-dev-server"
-version = "0.1.0"
-dependencies = [
- "str0m",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 //! Serves `POST /offer` and streams a looped H.264 file to one viewer.
 //!
 //! Usage: `rork-stream-dev-server [--listen 127.0.0.1:8189] [--ip 127.0.0.1] [--fps 30] <file.h264>`.
-//! Without a file it sends synthetic frames, which depacketize but do not decode.
+//! An Annex B stream carries no frame rate, so `--fps` sets the pace and should match the clip.
 
 use std::net::{IpAddr, TcpListener};
 
@@ -31,10 +31,11 @@ fn main() -> std::io::Result<()> {
         eprintln!("--fps must be at least 1");
         std::process::exit(2);
     }
-    let video = match file {
-        Some(path) => Video::from_annex_b(&std::fs::read(&path)?, fps)?,
-        None => Video::synthetic(300, 60, 20_000, fps),
+    let Some(path) = file else {
+        eprintln!("usage: rork-stream-dev-server [--listen ADDR] [--ip IP] [--fps N] <file.h264>");
+        std::process::exit(2);
     };
+    let video = Video::from_annex_b(&std::fs::read(&path)?, fps)?;
     eprintln!("{} frames at {fps} fps, POST http://{listen}/offer", video.frames.len());
     let listener = TcpListener::bind(&listen)?;
     Sender::new(video, ip).serve(listener);
