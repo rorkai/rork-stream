@@ -48,7 +48,10 @@ struct Relay {
 
 impl Relay {
     fn start() -> Relay {
-        let listen = UdpSocket::bind("127.0.0.1:0").unwrap();
+        Relay::listen(UdpSocket::bind("127.0.0.1:0").unwrap())
+    }
+
+    fn listen(listen: UdpSocket) -> Relay {
         listen.set_nonblocking(true).unwrap();
         let address = listen.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -138,13 +141,17 @@ impl Drop for Relay {
 
 /// Streams for a few seconds and returns the paths reported and the number of frames.
 fn stream(relay: &Relay, relay_only: bool) -> (Vec<Path>, usize) {
+    stream_through(&format!("turn:{}", relay.address), relay_only)
+}
+
+fn stream_through(url: &str, relay_only: bool) -> (Vec<Path>, usize) {
     let sender = Sender::new(Video::synthetic(120, 30, 20_000, 60), [127, 0, 0, 1].into());
     let session = Session::new(Config {
         interfaces: Interfaces::Loopback,
         relay_only,
     });
     session.add_ice_server(IceServer {
-        url: format!("turn:{}", relay.address),
+        url: url.into(),
         username: Some("user".into()),
         credential: Some("password".into()),
     });
@@ -213,4 +220,23 @@ fn a_relay_only_session_fails_once_its_relay_is_unreachable() {
     }
     session.stop();
     assert_eq!(states, [State::Checking, State::Failed, State::Closed]);
+}
+
+#[test]
+fn a_relay_moves_on_when_its_first_address_refuses() {
+    // localhost names 127.0.0.1 first and ::1 second, and only ::1 has the server.
+    let Ok(listen) = UdpSocket::bind("[::1]:0") else {
+        eprintln!("skipped: no IPv6 loopback");
+        return;
+    };
+    let port = listen.local_addr().unwrap().port();
+    assert!(
+        UdpSocket::bind(("127.0.0.1", port)).is_ok(),
+        "port {port} is taken on 127.0.0.1"
+    );
+    let relay = Relay::listen(listen);
+    let (paths, frames) = stream_through(&format!("turn:localhost:{port}"), true);
+    assert!(frames >= 30, "got {frames} frames");
+    assert_eq!(paths, [Path::Relay(RelayTransport::Udp)]);
+    drop(relay);
 }

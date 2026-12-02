@@ -644,7 +644,7 @@ impl Loop {
             for (i, relay) in self.relays.iter_mut().enumerate() {
                 if relay.deadline().is_some_and(|at| at <= now) {
                     let mut out = Vec::new();
-                    relay.timeout(now, &mut out);
+                    relay.timeout(self.poll.registry(), now, &mut out);
                     self.deliveries.extend(out.into_iter().map(|d| (i, d)));
                     relays_ran = true;
                 }

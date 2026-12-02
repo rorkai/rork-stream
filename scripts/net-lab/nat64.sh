@@ -12,8 +12,9 @@
 # Needs Docker, openssl and the 60 fps sample clip from scripts/make-test-video.sh.
 set -eu
 
+lab_extra=nat64.yaml
 . "$(dirname "$0")/lab.sh"
-compose --profile nat64 build -q nat64
+compose build -q nat64
 start_lab coturn sender nat64 dns64
 
 # Runs the receiver on the IPv6-only network, routing the NAT64 prefix to tayga and resolving

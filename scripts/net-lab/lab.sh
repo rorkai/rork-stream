@@ -34,13 +34,14 @@ docker run --rm -v "$root:/src:ro" -v rork-stream-net-lab-cargo:/usr/local/cargo
         && cargo build -q --release -p rork-stream-dev-server \
         && cp /target/release/examples/receive /target/release/rork-stream-dev-server /out/'
 
-compose() { docker compose -p rork-stream-net-lab -f "$lab/compose.yaml" "$@"; }
+# nat64.sh sets lab_extra to the compose file it adds.
+compose() { docker compose -p rork-stream-net-lab -f "$lab/compose.yaml" ${lab_extra:+-f "$lab/$lab_extra"} "$@"; }
 
 # Starts the services named, which take the lab down on exit unless --keep was given.
 start_lab() {
     compose --profile client build -q client
-    compose --profile nat64 up -d --force-recreate "$@" 2>/dev/null
-    [ -n "$keep" ] || trap 'compose --profile client --profile nat64 down 2>/dev/null' EXIT
+    compose up -d --force-recreate "$@" 2>/dev/null
+    [ -n "$keep" ] || trap 'compose --profile client down --remove-orphans 2>/dev/null' EXIT
     sleep 2
 }
 

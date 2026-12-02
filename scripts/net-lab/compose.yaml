@@ -1,16 +1,11 @@
 # The sender's media address is on a network the client has no route to, so media reaches the
-# client only through coturn, which sits on both networks. The nat64 profile adds an IPv6-only
-# network whose client reaches both IPv4 networks only through a NAT64 and DNS64.
+# client only through coturn, which sits on both networks. nat64.yaml adds an IPv6-only network.
 networks:
   media:
     internal: true
     ipam: { config: [{ subnet: 172.30.1.0/24 }] }
   edge:
     ipam: { config: [{ subnet: 172.30.2.0/24 }] }
-  v6only:
-    enable_ipv4: false
-    enable_ipv6: true
-    ipam: { config: [{ subnet: "fd00:64::/64" }] }
 services:
   coturn:
     image: coturn/coturn:4.19.2
@@ -41,27 +36,3 @@ services:
     networks:
       edge: { ipv4_address: 172.30.2.4 }
     profiles: [client]
-  nat64:
-    build: { context: ., dockerfile: nat64.Dockerfile }
-    cap_add: [NET_ADMIN]
-    devices: ["/dev/net/tun"]
-    sysctls: { net.ipv4.ip_forward: 1, net.ipv6.conf.all.forwarding: 1 }
-    networks:
-      media: { ipv4_address: 172.30.1.64 }
-      edge: { ipv4_address: 172.30.2.64 }
-      v6only: { ipv6_address: "fd00:64::64" }
-    profiles: [nat64]
-  dns64:
-    image: coredns/coredns:1.12.1
-    command: ["-conf", "/Corefile"]
-    volumes: ["./Corefile:/Corefile:ro"]
-    networks:
-      v6only: { ipv6_address: "fd00:64::53" }
-    profiles: [nat64]
-  client6:
-    image: rork-stream-net-lab-client
-    cap_add: [NET_ADMIN]
-    volumes: ["./.state/bin:/lab/bin:ro"]
-    networks:
-      v6only: { ipv6_address: "fd00:64::4" }
-    profiles: [nat64]

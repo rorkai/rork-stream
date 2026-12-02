@@ -29,6 +29,9 @@ const MAX_OUTGOING: usize = 256 * 1024;
 // connect included, before it counts as failed.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
+// How long one of a server's addresses may take to allocate while others are left to try.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
+
 turn_client_proto::impl_client!(Client, (Udp, TurnClientUdp), (Tcp, TurnClientTcp));
 
 /// How the session reaches a TURN server.
@@ -129,6 +132,10 @@ pub(crate) struct Relay {
     pub failed: bool,
     wait: Option<Instant>,
     give_up: Option<Instant>,
+    // The server's addresses not tried yet, and when the current attempt moves on to them.
+    remaining: Vec<SocketAddr>,
+    attempt: Option<Instant>,
+    retry: bool,
 }
 
 impl Relay {
@@ -151,6 +158,9 @@ impl Relay {
             failed: false,
             wait: None,
             give_up: Some(base + SETUP_TIMEOUT),
+            remaining: Vec::new(),
+            attempt: None,
+            retry: false,
         }
     }
 
@@ -159,18 +169,24 @@ impl Relay {
         if self.failed {
             return None;
         }
-        [self.wait, self.give_up].into_iter().flatten().min()
+        [self.wait, self.give_up, self.attempt].into_iter().flatten().min()
     }
 
-    /// Opens a socket to the first of the server's addresses that the host has a route to, once
-    /// a lookup found them. IPv4 comes first, because the allocation is IPv4 whatever family
-    /// reaches the server (RFC 6156 section 4.2) and a host with IPv4 reaches it most directly.
-    /// An IPv6-only network refuses an IPv4 address at once, so an IPv6 or synthesized NAT64
-    /// address after it gets its turn.
+    /// Tries the server's addresses, once a lookup found them, until one allocates. IPv4 comes
+    /// first, because the allocation is IPv4 whatever family reaches the server (RFC 6156
+    /// section 4.2) and a host with IPv4 reaches it most directly. An IPv6-only network refuses
+    /// an IPv4 address at once, so an IPv6 or synthesized NAT64 address after it gets its turn.
     pub fn connect(&mut self, addresses: &[SocketAddr], registry: &Registry, now: Instant, out: &mut Vec<Delivery>) {
-        let mut addresses = addresses.to_vec();
-        addresses.sort_by_key(SocketAddr::is_ipv6);
-        for server in addresses {
+        self.remaining = addresses.to_vec();
+        self.remaining.sort_by_key(SocketAddr::is_ipv6);
+        self.remaining.reverse();
+        self.attempt_next(registry, now, out);
+    }
+
+    /// Opens a socket to the next address the host has a route to.
+    fn attempt_next(&mut self, registry: &Registry, now: Instant, out: &mut Vec<Delivery>) {
+        // `remaining` is in reverse order, so the next address is at its end.
+        while let Some(server) = self.remaining.pop() {
             let opened = match self.url.transport {
                 RelayTransport::Udp => open_udp(server).map(Socket::Udp),
                 RelayTransport::Tcp | RelayTransport::Tls => TcpStream::connect(server).map(|stream| Socket::Tcp {
@@ -191,16 +207,44 @@ impl Relay {
             let udp = matches!(socket, Socket::Udp(_));
             self.server = Some(server);
             self.socket = Some(socket);
+            self.attempt = (!self.remaining.is_empty()).then(|| now + ATTEMPT_TIMEOUT);
             if udp {
                 self.start_client(now, out);
             }
+            self.advance(registry, now, out);
             return;
         }
+        self.remaining.clear();
         self.fail();
+    }
+
+    /// Drops the current attempt for the next address after it failed.
+    fn advance(&mut self, registry: &Registry, now: Instant, out: &mut Vec<Delivery>) {
+        if !std::mem::take(&mut self.retry) {
+            return;
+        }
+        match self.socket.take() {
+            Some(Socket::Udp(mut udp)) => drop(registry.deregister(&mut udp)),
+            Some(Socket::Tcp { mut stream, .. }) => drop(registry.deregister(&mut stream)),
+            None => {}
+        }
+        self.server = None;
+        self.client = None;
+        self.tls = None;
+        self.outgoing.clear();
+        self.waiting.clear();
+        self.wait = None;
+        self.attempt = None;
+        self.attempt_next(registry, now, out);
     }
 
     /// Reads what the socket has and writes what waits, after the poll reported it ready.
     pub fn ready(&mut self, registry: &Registry, now: Instant, out: &mut Vec<Delivery>) {
+        self.read_and_write(registry, now, out);
+        self.advance(registry, now, out);
+    }
+
+    fn read_and_write(&mut self, registry: &Registry, now: Instant, out: &mut Vec<Delivery>) {
         if self.failed {
             return;
         }
@@ -253,13 +297,16 @@ impl Relay {
     }
 
     /// Lets the client retransmit, refresh and expire, at the time [`Relay::deadline`] named.
-    pub fn timeout(&mut self, now: Instant, out: &mut Vec<Delivery>) {
+    pub fn timeout(&mut self, registry: &Registry, now: Instant, out: &mut Vec<Delivery>) {
         if self.give_up.is_some_and(|at| at <= now) {
-            return self.fail();
-        }
-        if self.client.is_some() {
+            self.remaining.clear();
+            self.fail();
+        } else if self.attempt.is_some_and(|at| at <= now) {
+            self.fail();
+        } else if self.client.is_some() {
             self.pump(now, out);
         }
+        self.advance(registry, now, out);
     }
 
     /// Sends `data` from the relayed address to `peer`. The first packet to a peer waits while
@@ -383,6 +430,8 @@ impl Relay {
                 TurnEvent::AllocationCreated(_, relayed) => {
                     self.relayed = Some(relayed);
                     self.give_up = None;
+                    self.attempt = None;
+                    self.remaining.clear();
                     out.push(Delivery::Allocated { relayed, local });
                 }
                 TurnEvent::AllocationCreateFailed(_) => failed = true,
@@ -480,7 +529,13 @@ impl Relay {
         }
     }
 
+    /// Gives up the current address, for the next one if any is left and nothing was
+    /// allocated, or for good.
     fn fail(&mut self) {
+        if self.relayed.is_none() && !self.remaining.is_empty() {
+            self.retry = true;
+            return;
+        }
         self.failed = true;
         self.relayed = None;
         self.wait = None;
