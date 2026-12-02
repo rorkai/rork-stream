@@ -28,3 +28,13 @@ jobs:
       - run: cargo test --locked
       - run: scripts/build-xcframework.sh
       - run: xcodebuild -scheme RorkStream -destination 'generic/platform=iOS Simulator' build
+      - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
+        with:
+          working_directory: demo
+          install: true
+          cache: true
+      - run: tuist generate --no-open
+        working-directory: demo
+      - run: >-
+          xcodebuild -workspace demo/RorkStreamDemo.xcworkspace -scheme RorkStreamDemo
+          -destination 'generic/platform=iOS Simulator' build
