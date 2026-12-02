@@ -1,1 +1,3 @@
-RorkStreamDemo.xcodeproj/
+*.xcodeproj/
+*.xcworkspace/
+Derived/

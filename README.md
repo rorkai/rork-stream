@@ -89,18 +89,23 @@ message comes back.
 
 ## Demo
 
-Build the library and a test video, then start the dev server and leave it running:
+Build the library and the test clips, then start the dev server and leave it running:
 
 ```sh
 scripts/build-xcframework.sh
 scripts/make-test-video.sh            # needs ffmpeg with libx264
-cargo run --release -p rork-stream-dev-server -- build/test-638x1386.h264
+cargo run --release -p rork-stream-dev-server -- --fps 30 build/sample-30fps.h264
 ```
 
-In a second terminal, generate the demo project and open it:
+`make-test-video.sh` renders a sample scene from `scripts/test-video`, a list that scrolls while
+two shapes cross it, as a 720×1566 portrait clip at 30 and 60 fps. An H.264 file carries no frame
+rate, so the dev server's `--fps` sets the pace and should match the clip.
+
+In a second terminal, generate the demo project with [Tuist](https://tuist.dev), which
+[mise](https://mise.jdx.dev) installs at the version `demo/mise.toml` and `demo/mise.lock` pin, and open it:
 
 ```sh
-cd demo && xcodegen generate && open RorkStreamDemo.xcodeproj
+cd demo && mise install && mise exec -- tuist generate
 ```
 
 Run `RorkStreamDemo` on a simulator and tap Connect. The simulator reaches the dev server on the
@@ -111,19 +116,28 @@ print its numbers as one `METRICS` line.
 
 ## Measured
 
-On 2026-12-01, with Xcode 27.2 on an M5 Max, a 638×1386 Constrained Baseline stream at 30 fps
-and 2 Mbit/s, and the iOS 26.5 simulator over loopback:
+On 2026-12-02, with Xcode 27.2 on an M5 Max, the sample clips at 2 Mbit/s, and the iOS 26.5
+simulator over loopback:
 
-| What | Result |
+| What | 30 fps | 60 fps |
+|---|---|---|
+| Connect tap to the first decoded frame handed to the display layer, 5 cold launches | 65–76 ms | 69–75 ms |
+| Of which the HTTP request with the offer and answer | 38–48 ms | 41–46 ms |
+| Frames decoded and handed to the display layer | 30.0 fps | 60.1 fps |
+| Average decode time per run | 1.7–2.0 ms | 1.6–2.0 ms |
+| Demo app CPU over 30 s, as one core's share | 18% | 29% |
+| Library CPU alone, in a macOS process receiving the same clip for 8 s | 2.8–3.5% | 3.9–4.3% |
+| Touch echo round trip, 92 of 92 messages in each run | 1–2 ms p50, 3–4 ms p95 | 1 ms p50, 2 ms p95 |
+
+| What | Size |
 |---|---|
 | Added to the executable of a Release arm64 app, stripped | 3.05 MB |
 | Added to that app zipped | 1.35 MB |
-| Connect tap to the first decoded frame handed to the display layer, 5 cold launches | 65–84 ms |
-| Of which the HTTP request with the offer and answer | 37–53 ms |
-| Frames decoded and handed to the display layer | 30.0 fps, 1.8–1.9 ms average decode |
-| Demo app CPU over 30 s, as one core's share | 15% |
-| Library CPU alone, in a macOS process receiving the same stream for 8 s | 1.5–1.6% |
-| Touch echo round trip, 92 of 92 messages in each run | 1–2 ms p50, 3 ms p95 |
+
+Nothing in the library holds the rate down. The session hands over every access unit as it
+completes, and the decoder and the view take each frame as it comes. The rate is the clip's and
+the dev server's. The offer allows H.264 up to level 5.2. str0m's default of 3.1 would tell a
+sender that honours it to stay near 24 fps at 720×1566.
 
 The sizes compare `demo/RorkStreamSizeLinked`, which calls every part of the package so the
 linker keeps all of it, with `demo/RorkStreamSizeEmpty`, which shows only text. Both are built
@@ -133,9 +147,9 @@ CODE_SIGNING_ALLOWED=NO`, their executables stripped with `strip -x` and their a
 
 The demo's CPU figure is the app's CPU time over 30 s of streaming, from `ps`. It includes
 decoding, which the simulator does in software inside the app (`H264SW.videocodec` is mapped
-into its process), and redrawing the numbers on screen 30 times a second. The library's own
-figure is `time` of a Rust process on macOS that ran a session against the dev server with the
-same video, and received 240 frames in 8 s.
+into its process), and redrawing the numbers on screen. The library's own figure is `time` of a
+Rust process on macOS that ran a session against the dev server, with the Mac under other load
+at the time.
 
 ## Not yet supported
 
