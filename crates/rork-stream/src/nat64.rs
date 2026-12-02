@@ -29,10 +29,36 @@ impl Prefix {
     /// holds a prefix of the network's NAT64s (RFC 7050 section 3). Blocks while the resolver
     /// works.
     pub fn discover() -> Vec<Prefix> {
+        let answers = ("ipv4only.arpa.", 0)
+            .to_socket_addrs()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| match a.ip() {
+                IpAddr::V6(v6) => Some(v6),
+                IpAddr::V4(_) => None,
+            })
+            .collect::<Vec<_>>();
+        Prefix::from_answers(&answers)
+    }
+
+    /// The distinct prefixes the answers hold. An answer that holds a well-known address at more
+    /// than one length counts at the length where another answer holds the other well-known
+    /// address under the same prefix (RFC 7050 section 3), and is skipped when none does.
+    fn from_answers(answers: &[Ipv6Addr]) -> Vec<Prefix> {
         let mut prefixes = Vec::new();
-        for address in ("ipv4only.arpa", 0).to_socket_addrs().into_iter().flatten() {
-            if let IpAddr::V6(v6) = address.ip()
-                && let Some(prefix) = Prefix::of(v6)
+        for answer in answers {
+            let found = Prefix::within(*answer);
+            let chosen = match found[..] {
+                [(prefix, _)] => Some(prefix),
+                _ => found.iter().find_map(|&(prefix, embedded)| {
+                    let other = WELL_KNOWN.into_iter().find(|w| *w != embedded)?;
+                    answers
+                        .iter()
+                        .any(|a| Prefix::within(*a).contains(&(prefix, other)))
+                        .then_some(prefix)
+                }),
+            };
+            if let Some(prefix) = chosen
                 && !prefixes.contains(&prefix)
             {
                 prefixes.push(prefix);
@@ -41,25 +67,20 @@ impl Prefix {
         prefixes
     }
 
-    /// The prefix under which `synthesized` holds one of the well-known addresses. An address
-    /// that holds one at more than one length is skipped, because the answer for the other
-    /// well-known address settles it (RFC 7050 section 3).
-    fn of(synthesized: Ipv6Addr) -> Option<Prefix> {
-        let bytes = synthesized.octets();
-        let mut matches = LAYOUTS.iter().filter(|(_, at)| {
-            let embedded = Ipv4Addr::from(at.map(|i| bytes[i]));
-            WELL_KNOWN.contains(&embedded)
-        });
-        let (len, _) = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
-        let mut prefix = [0; 16];
-        prefix[..len / 8].copy_from_slice(&bytes[..len / 8]);
-        Some(Prefix {
-            bytes: prefix,
-            len: *len,
-        })
+    /// Each prefix under which `answer` holds a well-known address, with that address.
+    fn within(answer: Ipv6Addr) -> Vec<(Prefix, Ipv4Addr)> {
+        let bytes = answer.octets();
+        LAYOUTS
+            .iter()
+            .filter_map(|&(len, at)| {
+                let embedded = Ipv4Addr::from(at.map(|i| bytes[i]));
+                WELL_KNOWN.contains(&embedded).then(|| {
+                    let mut prefix = [0; 16];
+                    prefix[..len / 8].copy_from_slice(&bytes[..len / 8]);
+                    (Prefix { bytes: prefix, len }, embedded)
+                })
+            })
+            .collect()
     }
 
     /// The IPv6 address that reaches `v4` through this prefix's NAT64.
@@ -105,17 +126,24 @@ mod tests {
     }
 
     #[test]
-    fn the_prefix_comes_from_a_synthesized_well_known_address() {
-        let prefix = Prefix::of(v6("64:ff9b::c000:aa")).unwrap();
+    fn the_prefix_comes_from_the_discovery_answers() {
+        let found = Prefix::from_answers(&[v6("64:ff9b::c000:aa"), v6("64:ff9b::c000:ab")]);
+        assert_eq!(found.len(), 1);
         assert_eq!(
-            prefix.synthesize(Ipv4Addr::new(203, 0, 113, 5)),
+            found[0].synthesize(Ipv4Addr::new(203, 0, 113, 5)),
             v6("64:ff9b::cb00:7105")
         );
-        let prefix = Prefix::of(v6("2001:db8:122:344:c0:0:aa00:0")).unwrap();
-        assert_eq!(prefix.len, 64);
-        assert_eq!(Prefix::of(v6("2001:db8::1")), None);
-        // 192.0.0.170 under 2001:db8::/32, which also reads as 192.0.0.170 under /96.
-        assert_eq!(Prefix::of(v6("2001:db8:c000:aa::c000:aa")), None);
-        assert_eq!(Prefix::of(v6("2001:db8:c000:ab::")).map(|p| p.len), Some(32));
+        let found = Prefix::from_answers(&[v6("2001:db8:122:344:c0:0:aa00:0")]);
+        assert_eq!(found.iter().map(|p| p.len).collect::<Vec<_>>(), [64]);
+        assert_eq!(Prefix::from_answers(&[v6("2001:db8::1")]), []);
+    }
+
+    #[test]
+    fn the_other_answer_settles_an_address_that_reads_two_ways() {
+        // Under fd00:6464:c000:aa::/96 both answers also hold 192.0.0.170 where a /32 would.
+        let answers = [v6("fd00:6464:c000:aa::c000:aa"), v6("fd00:6464:c000:aa::c000:ab")];
+        let found = Prefix::from_answers(&answers);
+        assert_eq!(found.iter().map(|p| p.len).collect::<Vec<_>>(), [96]);
+        assert_eq!(Prefix::from_answers(&answers[..1]), []);
     }
 }

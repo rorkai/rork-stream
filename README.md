@@ -68,7 +68,7 @@ Relayed candidates are not in the offer. The sender learns them from the checks 
 them, which suits a sender that answers checks rather than sends its own, such as an ICE lite one.
 
 On an IPv6-only network with NAT64, the session finds the network's prefix by looking up
-`ipv4only.arpa` (RFC 7050) and adds an IPv6 address under it for each IPv4 candidate in the
+`ipv4only.arpa` (RFC 7050) and adds an IPv6 address under it for each IPv4 UDP candidate in the
 answer (RFC 6052), so the direct path works through the NAT64. A TURN server named by an IPv4
 address, or by a name without an IPv6 one, gets the same treatment.
 

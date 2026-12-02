@@ -163,11 +163,14 @@ impl Relay {
     }
 
     /// Opens a socket to the first of the server's addresses that the host has a route to, once
-    /// a lookup found them. An IPv6-only network refuses an IPv4 address at once, so a
-    /// synthesized NAT64 address after it gets its turn. The allocation is IPv4 whatever family
-    /// reaches the server (RFC 6156 section 4.2).
+    /// a lookup found them. IPv4 comes first, because the allocation is IPv4 whatever family
+    /// reaches the server (RFC 6156 section 4.2) and a host with IPv4 reaches it most directly.
+    /// An IPv6-only network refuses an IPv4 address at once, so an IPv6 or synthesized NAT64
+    /// address after it gets its turn.
     pub fn connect(&mut self, addresses: &[SocketAddr], registry: &Registry, now: Instant, out: &mut Vec<Delivery>) {
-        for &server in addresses {
+        let mut addresses = addresses.to_vec();
+        addresses.sort_by_key(SocketAddr::is_ipv6);
+        for server in addresses {
             let opened = match self.url.transport {
                 RelayTransport::Udp => open_udp(server).map(Socket::Udp),
                 RelayTransport::Tcp | RelayTransport::Tls => TcpStream::connect(server).map(|stream| Socket::Tcp {

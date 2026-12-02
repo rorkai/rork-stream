@@ -38,7 +38,7 @@ compose() { docker compose -p rork-stream-net-lab -f "$lab/compose.yaml" "$@"; }
 
 # Starts the services named, which take the lab down on exit unless --keep was given.
 start_lab() {
-    compose --profile client --profile nat64 build -q
+    compose --profile client build -q client
     compose --profile nat64 up -d --force-recreate "$@" 2>/dev/null
     [ -n "$keep" ] || trap 'compose --profile client --profile nat64 down 2>/dev/null' EXIT
     sleep 2
