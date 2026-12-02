@@ -112,7 +112,8 @@ fn main() {
                 }
                 last_frame = Some(at);
             }
-            Err(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         if reconnect && host_addresses() != addresses {
             addresses = host_addresses();
@@ -127,6 +128,9 @@ fn main() {
         }
     }
     session.stop();
+    if let Some(last) = last_frame {
+        longest_gap = longest_gap.max(Instant::now().min(end).saturating_duration_since(last));
+    }
     // Over the time from the first frame to the end, so a stream that stalls partway scores low.
     let fps = match first_frame {
         Some(first) if frames > 1 => f64::from(frames - 1) / end.duration_since(first).as_secs_f64(),
@@ -178,12 +182,11 @@ fn resolve(url: &str, location: &str) -> String {
 /// `http://` URL.
 fn exchange(method: &str, status: &str, url: &str, offer: &str) -> (String, Option<String>) {
     let (authority, path) = split(url);
-    let address = authority
+    let mut stream = authority
         .to_socket_addrs()
-        .ok()
-        .and_then(|mut a| a.next())
-        .expect("an address for the offer URL");
-    let mut stream = TcpStream::connect_timeout(&address, SIGNALING_TIMEOUT).expect("connect to the offer URL");
+        .expect("an address for the offer URL")
+        .find_map(|address| TcpStream::connect_timeout(&address, SIGNALING_TIMEOUT).ok())
+        .expect("connect to the offer URL");
     stream
         .set_read_timeout(Some(SIGNALING_TIMEOUT))
         .expect("a read timeout");

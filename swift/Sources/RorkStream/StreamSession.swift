@@ -141,8 +141,8 @@ public final class StreamSession: @unchecked Sendable {
     /// ``applyAnswer(_:)``, and the session then gathers its addresses and relays again.
     ///
     /// It blocks while the session's thread makes the offer, so call it off the delegate's
-    /// callbacks. Calling it again before the answer replaces the earlier offer, and only the
-    /// latest offer's answer may then be applied.
+    /// callbacks. Calling it again before the answer returns the same offer, so a late answer
+    /// still fits.
     ///
     /// - Parameter relayOnly: Whether the new path uses only TURN servers. Without it the session
     ///   keeps the choice it was created with.

@@ -213,7 +213,7 @@ struct Setup {
     answered: bool,
     // The answer's IPv4 UDP candidates, which an IPv6-only network reaches only through NAT64.
     remote_v4: Vec<RemoteV4>,
-    remote_ufrags: Vec<String>,
+    remote_ufrag: Option<String>,
     video: Option<Mid>,
     channels: Vec<ChannelId>,
 }
@@ -264,7 +264,7 @@ impl Session {
                 pending: None,
                 answered: false,
                 remote_v4: Vec::new(),
-                remote_ufrags: Vec::new(),
+                remote_ufrag: None,
                 video: None,
                 channels: Vec::new(),
             }))),
@@ -396,7 +396,7 @@ impl Session {
                 .map_err(|e| Error::Sdp(e.to_string()))?;
             setup.answered = true;
             setup.remote_v4 = ipv4_candidates(sdp);
-            setup.remote_ufrags = ice_ufrags(sdp);
+            setup.remote_ufrag = ice_ufrag(sdp);
             Ok(())
         })
     }
@@ -449,9 +449,8 @@ impl Session {
     /// and checks the new pairs.
     ///
     /// The offer has no candidates, so the peer learns them from the checks that arrive, as an
-    /// ICE lite one does. Calling it again before the answer replaces the earlier offer, and
-    /// only the answer to the latest offer may then be applied, because the peer of an earlier
-    /// one checks with credentials the session no longer has.
+    /// ICE lite one does. Calling it again before the answer returns the same offer, so an answer
+    /// that arrives late still fits, and only `relay_only` changes.
     pub fn restart_ice(&self, relay_only: bool) -> Result<String, Error> {
         self.ask(|reply| Command::Restart { relay_only, reply })
     }
@@ -554,8 +553,8 @@ struct Loop {
     addresses: Vec<SocketAddr>,
     relays: Vec<Relay>,
     remote_v4: Vec<RemoteV4>,
-    // The peer's ICE username fragments, which an answer to a restart must change.
-    remote_ufrags: Vec<String>,
+    // The peer's ICE username fragment, which an answer to a restart must change.
+    remote_ufrag: Option<String>,
     // The relayed candidate each relay added, withdrawn from ICE when the relay fails.
     relayed: Vec<Option<Candidate>>,
     deliveries: VecDeque<(usize, Delivery)>,
@@ -570,8 +569,7 @@ struct Loop {
     servers: Vec<IceServer>,
     interfaces: Interfaces,
     generation: usize,
-    // The restart offer waiting for its answer, and whether it gave up the direct path.
-    restart: Option<(SdpPendingOffer, bool)>,
+    restart: Option<PendingRestart>,
     video: Option<Mid>,
     channels: Vec<ChannelId>,
     awaiting_keyframe: bool,
@@ -605,7 +603,7 @@ impl Loop {
             relayed: vec![None; relays.len()],
             rtc: setup.rtc,
             remote_v4: setup.remote_v4,
-            remote_ufrags: setup.remote_ufrags,
+            remote_ufrag: setup.remote_ufrag,
             sockets: setup.sockets,
             addresses,
             relays,
@@ -662,12 +660,22 @@ impl Loop {
                     Command::Restart { relay_only, reply } if relay_only && !self.has_relays() => {
                         let _ = reply.send(Err(Error::NoAddress));
                     }
+                    Command::Restart { relay_only, reply } if self.restart.is_some() => {
+                        let restart = self.restart.as_mut().expect("checked above");
+                        restart.relay_only = relay_only;
+                        let _ = reply.send(Ok(restart.offer.clone()));
+                    }
                     Command::Restart { relay_only, reply } => {
                         let mut api = self.rtc.sdp_api();
                         api.ice_restart(false);
                         let offer = api.apply().map(|(offer, pending)| {
-                            self.restart = Some((pending, relay_only));
-                            offer.to_sdp_string()
+                            let offer = offer.to_sdp_string();
+                            self.restart = Some(PendingRestart {
+                                pending,
+                                offer: offer.clone(),
+                                relay_only,
+                            });
+                            offer
                         });
                         let _ = reply.send(offer.ok_or(Error::State("the session has nothing to offer")));
                     }
@@ -839,12 +847,18 @@ impl Loop {
     /// every TURN server again. Without an address or a TURN server it keeps the old path and
     /// the offer, so the answer can be applied again once the network is back.
     fn finish_restart(&mut self, sdp: &str) -> Result<(), Error> {
-        let Some((_, relay_only)) = self.restart else {
+        let Some(restart) = &self.restart else {
             return Err(Error::State("there is no restart offer to answer"));
         };
+        let relay_only = restart.relay_only;
         let answer = SdpAnswer::from_sdp_string(sdp).map_err(|e| Error::Sdp(e.to_string()))?;
-        let ufrags = ice_ufrags(sdp);
-        if ufrags.is_empty() || ufrags == self.remote_ufrags {
+        // str0m 0.26 installs the new credentials before it checks the media (2026-12-02), so an
+        // answer for other media would leave the session with neither the old path nor a new one.
+        if mids(sdp) != mids(&restart.offer) {
+            return Err(Error::Sdp("the answer's media do not match the offer".into()));
+        }
+        let ufrag = ice_ufrag(sdp);
+        if ufrag.is_none() || ufrag == self.remote_ufrag {
             return Err(Error::Sdp("the answer does not restart ICE".into()));
         }
         let addresses = if relay_only {
@@ -863,12 +877,12 @@ impl Loop {
         if fresh.is_empty() && !self.has_relays() {
             return Err(Error::NoAddress);
         }
-        let (pending, _) = self.restart.take().expect("checked above");
+        let restart = self.restart.take().expect("checked above");
         self.rtc
             .sdp_api()
-            .accept_answer(pending, answer)
+            .accept_answer(restart.pending, answer)
             .map_err(|e| Error::Sdp(e.to_string()))?;
-        self.remote_ufrags = ufrags;
+        self.remote_ufrag = ufrag;
         self.generation += 1;
         let now = Instant::now();
         for socket in &mut self.sockets {
@@ -1065,16 +1079,39 @@ impl Loop {
     }
 }
 
-/// The ICE username fragments of an SDP, at session and media level (RFC 8839 section 5.4).
-fn ice_ufrags(sdp: &str) -> Vec<String> {
-    let mut ufrags = sdp
+/// A restart offer waiting for its answer, and whether the restart gives up the direct path.
+struct PendingRestart {
+    pending: SdpPendingOffer,
+    offer: String,
+    relay_only: bool,
+}
+
+/// The ICE username fragment of an SDP's bundled transport, the first media section's own or
+/// else the session's (RFC 8839 section 5.4).
+fn ice_ufrag(sdp: &str) -> Option<String> {
+    let (mut session, mut media, mut section) = (None, None, 0);
+    for line in sdp.lines().map(str::trim) {
+        if line.starts_with("m=") {
+            section += 1;
+        } else if let Some(ufrag) = line.strip_prefix("a=ice-ufrag:") {
+            match section {
+                0 => session = Some(ufrag.to_owned()),
+                1 => media = Some(ufrag.to_owned()),
+                _ => {}
+            }
+        }
+    }
+    media.or(session)
+}
+
+/// The media identifiers of an SDP, sorted.
+fn mids(sdp: &str) -> Vec<&str> {
+    let mut mids = sdp
         .lines()
-        .filter_map(|line| line.trim().strip_prefix("a=ice-ufrag:"))
-        .map(str::to_owned)
+        .filter_map(|line| line.trim().strip_prefix("a=mid:"))
         .collect::<Vec<_>>();
-    ufrags.sort();
-    ufrags.dedup();
-    ufrags
+    mids.sort_unstable();
+    mids
 }
 
 /// A relay for every `turn:` and `turns:` server, each polled under its own token.
@@ -1165,7 +1202,17 @@ fn starts_picture(access_unit: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::starts_picture;
+    use super::{ice_ufrag, starts_picture};
+
+    #[test]
+    fn the_bundled_transport_takes_its_own_ufrag_over_the_session_one() {
+        let session_only = "v=0\r\na=ice-ufrag:old\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:0\r\n";
+        assert_eq!(ice_ufrag(session_only).as_deref(), Some("old"));
+        let overridden = "v=0\r\na=ice-ufrag:old\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=ice-ufrag:new\r\n\
+                          m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:other\r\n";
+        assert_eq!(ice_ufrag(overridden).as_deref(), Some("new"));
+        assert_eq!(ice_ufrag("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n"), None);
+    }
 
     #[test]
     fn a_key_frame_resumes_video_only_from_its_first_slice() {

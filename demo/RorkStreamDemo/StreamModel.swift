@@ -183,8 +183,7 @@ final class StreamModel {
         case sessionGone
     }
 
-    /// One `PATCH` of a restart offer. Each try makes a new offer, because a request that failed
-    /// may still have reached the server with the previous one.
+    /// One `PATCH` of the restart offer. Every try sends the same offer until an answer applies.
     private func restartOnce(_ session: StreamSession, at url: URL, attempt id: Int) async throws {
         let offer = try session.restartICE(relayOnly: relayOnly)
         var request = URLRequest(url: url)

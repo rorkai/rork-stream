@@ -70,7 +70,7 @@ int32_t rork_stream_session_add_channel(const RorkStreamSession *session, const 
 int32_t rork_stream_session_create_offer(const RorkStreamSession *session, char **offer);
 int32_t rork_stream_session_apply_answer(const RorkStreamSession *session, const char *sdp);
 // Stores an offer that restarts ICE on a running session in *offer, freed like the first offer.
-// A second call before the answer replaces the first offer, and only its answer may be applied.
+// A second call before the answer returns the same offer, with relay_only taken from it.
 int32_t rork_stream_session_restart_ice(const RorkStreamSession *session, bool relay_only, char **offer);
 
 int32_t rork_stream_session_start(const RorkStreamSession *session, RorkStreamCallbacks callbacks);

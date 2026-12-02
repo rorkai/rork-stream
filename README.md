@@ -78,7 +78,7 @@ Media keeps flowing on the old path until then. The session then binds sockets o
 the host has at that moment, allocates on every TURN server again and checks the new pairs.
 Noticing the change is the caller's, such as through `NWPathMonitor` on Apple platforms, because
 so is signaling. `restart_ice(true)` reconnects through the relays alone. Calling `restart_ice`
-again before the answer replaces the earlier offer, and only the latest offer's answer applies.
+again before the answer returns the same offer, so a late answer still fits.
 
 `start` returns before ICE, DTLS and SCTP are up. Send on a channel once the handler's
 `channel_open` has reported it, because a message sent earlier is dropped.

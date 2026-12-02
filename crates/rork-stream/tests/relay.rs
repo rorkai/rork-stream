@@ -265,13 +265,17 @@ fn an_ice_restart_moves_a_running_session_onto_the_relay() {
     let (tx, rx) = mpsc::channel();
     session.start(Box::new(Collect(tx))).unwrap();
 
-    // Counts frames and records paths until `frames` more frames came or ten seconds passed.
+    // Counts frames and records paths until `frames` more frames came on the latest path or ten
+    // seconds passed.
     let mut paths = Vec::new();
     let mut take = |frames: usize| {
         let (deadline, mut seen) = (Instant::now() + Duration::from_secs(10), 0);
         while Instant::now() < deadline && seen < frames {
             match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(Seen::Path(path)) => paths.push(path),
+                Ok(Seen::Path(path)) => {
+                    paths.push(path);
+                    seen = 0;
+                }
                 Ok(Seen::Frame) => seen += 1,
                 Ok(Seen::State(_)) | Err(_) => {}
             }
