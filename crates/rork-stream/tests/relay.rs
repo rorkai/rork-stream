@@ -1,0 +1,247 @@
+//! Runs the client against the dev server through a TURN server on the loopback interface.
+
+use std::io;
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use rork_stream::{Config, Handler, IceServer, Interfaces, Path, RelayTransport, Session, State, VideoFrame};
+use rork_stream_dev_server::{Sender, Video};
+use turn_server_proto::api::{TurnServerApi, TurnServerPollRet};
+use turn_server_proto::server::TurnServer;
+use turn_server_proto::stun::agent::Transmit;
+use turn_server_proto::types::prelude::DelayedTransmitBuild;
+use turn_server_proto::types::{Instant as TurnInstant, TransportType};
+
+enum Seen {
+    State(State),
+    Path(Path),
+    Frame,
+}
+
+struct Collect(mpsc::Sender<Seen>);
+
+impl Handler for Collect {
+    fn state(&mut self, state: State) {
+        let _ = self.0.send(Seen::State(state));
+    }
+    fn video(&mut self, _: VideoFrame<'_>) {
+        let _ = self.0.send(Seen::Frame);
+    }
+    fn channel_open(&mut self, _: usize) {}
+    fn channel_close(&mut self, _: usize) {}
+    fn channel_data(&mut self, _: usize, _: &[u8], _: bool) {}
+    fn path(&mut self, path: Path) {
+        let _ = self.0.send(Seen::Path(path));
+    }
+}
+
+/// A TURN server on a loopback UDP port, run on its own thread until dropped.
+struct Relay {
+    address: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Relay {
+    fn start() -> Relay {
+        Relay::listen(UdpSocket::bind("127.0.0.1:0").unwrap())
+    }
+
+    fn listen(listen: UdpSocket) -> Relay {
+        listen.set_nonblocking(true).unwrap();
+        let address = listen.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let base = Instant::now();
+            let now = || TurnInstant::from_nanos(base.elapsed().as_nanos() as i64);
+            let mut server = TurnServer::new(TransportType::Udp, address, "test".into());
+            server.add_user("user".into(), "password".into());
+            let mut sockets = vec![listen];
+            let mut buf = [0u8; 2048];
+            while !stopping.load(Ordering::Relaxed) {
+                let mut idle = true;
+                for i in 0..sockets.len() {
+                    let local = sockets[i].local_addr().unwrap();
+                    while let Ok((n, from)) = sockets[i].recv_from(&mut buf) {
+                        idle = false;
+                        let transmit = Transmit::new(&buf[..n], TransportType::Udp, from, local);
+                        if let Some(reply) = server.recv(transmit, now()) {
+                            send(&sockets, reply.from, reply.to, &reply.data.build());
+                        }
+                    }
+                }
+                loop {
+                    match server.poll(now()) {
+                        TurnServerPollRet::AllocateSocket {
+                            transport,
+                            listen_addr,
+                            client_addr,
+                            allocation_transport,
+                            family,
+                        } => {
+                            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+                            socket.set_nonblocking(true).unwrap();
+                            let relayed = socket.local_addr().unwrap();
+                            sockets.push(socket);
+                            server.allocated_socket(
+                                transport,
+                                listen_addr,
+                                client_addr,
+                                allocation_transport,
+                                family,
+                                Ok(relayed),
+                                now(),
+                            );
+                        }
+                        TurnServerPollRet::WaitUntil(_) => break,
+                        _ => {}
+                    }
+                }
+                while let Some(transmit) = server.poll_transmit(now()) {
+                    send(&sockets, transmit.from, transmit.to, &transmit.data);
+                }
+                if idle {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        Relay {
+            address,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+fn send(sockets: &[UdpSocket], from: SocketAddr, to: SocketAddr, data: &[u8]) {
+    if let Some(socket) = sockets.iter().find(|s| s.local_addr().ok() == Some(from)) {
+        let _ = socket.send_to(data, to).or_else(|e| {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                Ok(0)
+            } else {
+                Err(e)
+            }
+        });
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Streams for a few seconds and returns the paths reported and the number of frames.
+fn stream(relay: &Relay, relay_only: bool) -> (Vec<Path>, usize) {
+    stream_through(&format!("turn:{}", relay.address), relay_only)
+}
+
+fn stream_through(url: &str, relay_only: bool) -> (Vec<Path>, usize) {
+    let sender = Sender::new(Video::synthetic(120, 30, 20_000, 60), [127, 0, 0, 1].into());
+    let session = Session::new(Config {
+        interfaces: Interfaces::Loopback,
+        relay_only,
+    });
+    session.add_ice_server(IceServer {
+        url: url.into(),
+        username: Some("user".into()),
+        credential: Some("password".into()),
+    });
+    session.add_video().unwrap();
+    let offer = session.create_offer().unwrap();
+    session.apply_answer(&sender.answer(&offer).unwrap()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    session.start(Box::new(Collect(tx))).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (mut paths, mut frames) = (Vec::new(), 0);
+    while Instant::now() < deadline && frames < 30 {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Seen::Path(path)) => paths.push(path),
+            Ok(Seen::Frame) => frames += 1,
+            Ok(Seen::State(_)) | Err(_) => {}
+        }
+    }
+    session.stop();
+    (paths, frames)
+}
+
+#[test]
+fn relay_only_streams_through_the_turn_server() {
+    let relay = Relay::start();
+    let (paths, frames) = stream(&relay, true);
+    assert!(frames >= 30, "got {frames} frames");
+    assert_eq!(paths, [Path::Relay(RelayTransport::Udp)]);
+}
+
+#[test]
+fn the_direct_path_wins_the_race_when_it_works() {
+    let relay = Relay::start();
+    let (paths, frames) = stream(&relay, false);
+    assert!(frames >= 30, "got {frames} frames");
+    assert_eq!(paths, [Path::Direct]);
+}
+
+#[test]
+fn a_relay_only_session_fails_once_its_relay_is_unreachable() {
+    let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = closed.local_addr().unwrap();
+    drop(closed);
+    let sender = Sender::new(Video::synthetic(120, 30, 20_000, 60), [127, 0, 0, 1].into());
+    let session = Session::new(Config {
+        interfaces: Interfaces::Loopback,
+        relay_only: true,
+    });
+    session.add_ice_server(IceServer {
+        url: format!("turn:{address}"),
+        username: Some("user".into()),
+        credential: Some("password".into()),
+    });
+    session.add_video().unwrap();
+    let offer = session.create_offer().unwrap();
+    session.apply_answer(&sender.answer(&offer).unwrap()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    session.start(Box::new(Collect(tx))).unwrap();
+    let mut states = Vec::new();
+    while let Ok(seen) = rx.recv_timeout(Duration::from_secs(10)) {
+        if let Seen::State(state) = seen {
+            states.push(state);
+            if state == State::Closed {
+                break;
+            }
+        }
+    }
+    session.stop();
+    assert_eq!(states, [State::Checking, State::Failed, State::Closed]);
+}
+
+#[test]
+fn a_relay_moves_on_when_its_first_address_refuses() {
+    // The relay tries localhost's 127.0.0.1 before its ::1, and only ::1 has the server.
+    let Ok(listen) = UdpSocket::bind("[::1]:0") else {
+        eprintln!("skipped: no IPv6 loopback");
+        return;
+    };
+    let port = listen.local_addr().unwrap().port();
+    let names = ("localhost", port).to_socket_addrs().unwrap().collect::<Vec<_>>();
+    if !names.iter().any(SocketAddr::is_ipv4) || !names.iter().any(SocketAddr::is_ipv6) {
+        eprintln!("skipped: localhost does not resolve to both families here ({names:?})");
+        return;
+    }
+    assert!(
+        UdpSocket::bind(("127.0.0.1", port)).is_ok(),
+        "port {port} is taken on 127.0.0.1"
+    );
+    let relay = Relay::listen(listen);
+    let (paths, frames) = stream_through(&format!("turn:localhost:{port}"), true);
+    assert!(frames >= 30, "got {frames} frames");
+    assert_eq!(paths, [Path::Relay(RelayTransport::Udp)]);
+    drop(relay);
+}

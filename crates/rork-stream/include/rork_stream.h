@@ -22,11 +22,17 @@ extern "C" {
 #define RORK_STREAM_INTERFACES_ALL 0
 #define RORK_STREAM_INTERFACES_LOOPBACK 1
 
+#define RORK_STREAM_PATH_DIRECT 1
+#define RORK_STREAM_PATH_RELAY_UDP 2
+#define RORK_STREAM_PATH_RELAY_TCP 3
+#define RORK_STREAM_PATH_RELAY_TLS 4
+
 #define RORK_STREAM_STATE_CHECKING 1
 #define RORK_STREAM_STATE_ICE_CONNECTED 2
 #define RORK_STREAM_STATE_CONNECTED 3
 #define RORK_STREAM_STATE_DISCONNECTED 4
 #define RORK_STREAM_STATE_CLOSED 5
+#define RORK_STREAM_STATE_FAILED 6
 
 typedef struct RorkStreamSession RorkStreamSession;
 
@@ -41,11 +47,14 @@ typedef struct RorkStreamCallbacks {
     void (*on_channel_open)(void *context, int32_t channel);
     void (*on_channel_close)(void *context, int32_t channel);
     void (*on_channel_data)(void *context, int32_t channel, const uint8_t *data, size_t len, bool binary);
+    // Media started to arrive over a RORK_STREAM_PATH_* path, at first and after each change.
+    void (*on_path)(void *context, int32_t path);
     // Called exactly once, last, when the session no longer uses context, also when starting fails.
     void (*on_release)(void *context);
 } RorkStreamCallbacks;
 
-RorkStreamSession *rork_stream_session_new(int32_t interfaces);
+// With relay_only the session uses only candidates relayed by the TURN servers it is given.
+RorkStreamSession *rork_stream_session_new(int32_t interfaces, bool relay_only);
 void rork_stream_session_free(RorkStreamSession *session);
 const char *rork_stream_session_last_error(const RorkStreamSession *session);
 

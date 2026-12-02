@@ -1,10 +1,11 @@
 //! A receive-only WebRTC session: one offer, one answer, then a thread that owns the network.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
-use std::sync::Mutex;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -17,9 +18,14 @@ use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
+use crate::nat64::Prefix;
 use crate::net::{self, Interfaces};
+use crate::relay::{Delivery, Relay, RelayTransport, ServerUrl};
 
 const WAKER: Token = Token(usize::MAX);
+
+/// The first poll token of a relay's socket. Host sockets take the tokens below it.
+const RELAY_TOKENS: usize = 1 << 20;
 
 /// The shortest gap between two key frame requests the session sends on its own. RFC 4585
 /// section 3.5 leaves the rate to the receiver, and a sender's encoder can only answer so fast.
@@ -50,6 +56,10 @@ const CLOSE_DRAIN: Duration = Duration::from_millis(200);
 pub struct Config {
     /// The local addresses to gather host candidates on.
     pub interfaces: Interfaces,
+    /// Whether to use only relayed candidates, as `iceTransportPolicy: "relay"` does (W3C WebRTC
+    /// section 4.2.1). A caller turns it on to reconnect through a relay after the direct path
+    /// failed, and it hides the local addresses from the peer.
+    pub relay_only: bool,
 }
 
 /// A TURN or STUN server as given in an `RTCIceServer` (W3C WebRTC section 4.2.1).
@@ -61,6 +71,15 @@ pub struct IceServer {
     pub username: Option<String>,
     /// The long-term credential's password, if the server needs one.
     pub credential: Option<String>,
+}
+
+/// The way media reaches the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Path {
+    /// Straight from the peer to a host candidate.
+    Direct,
+    /// Through a TURN server, reached over the given transport.
+    Relay(RelayTransport),
 }
 
 /// Where the session is in its life.
@@ -77,6 +96,9 @@ pub enum State {
     Disconnected = 4,
     /// The session ended, after `stop` or because the peer closed it.
     Closed = 5,
+    /// The session has no path left to the peer, because it has no direct path and every relay
+    /// failed. `Closed` follows.
+    Failed = 6,
 }
 
 /// One H.264 access unit, ready for a decoder.
@@ -103,6 +125,10 @@ pub trait Handler: Send + 'static {
     fn channel_close(&mut self, index: usize);
     /// A message arrived on the data channel at `index`.
     fn channel_data(&mut self, index: usize, data: &[u8], binary: bool);
+    /// Media started to arrive over `path`, at first and after each change of path.
+    fn path(&mut self, path: Path) {
+        let _ = path;
+    }
 }
 
 /// What went wrong in a call on [`Session`].
@@ -141,9 +167,20 @@ impl From<io::Error> for Error {
 }
 
 enum Command {
-    Send { index: usize, data: Vec<u8>, binary: bool },
+    Send {
+        index: usize,
+        data: Vec<u8>,
+        binary: bool,
+    },
     RequestKeyframe,
     Stop,
+    /// A lookup of the TURN server at this index in the relay list finished.
+    Resolved {
+        relay: usize,
+        addresses: Vec<SocketAddr>,
+    },
+    /// The network has a NAT64 behind each of these prefixes.
+    Nat64(Vec<Prefix>),
 }
 
 enum Section {
@@ -158,6 +195,8 @@ struct Setup {
     sockets: Vec<UdpSocket>,
     pending: Option<SdpPendingOffer>,
     answered: bool,
+    // The answer's IPv4 UDP candidates, which an IPv6-only network reaches only through NAT64.
+    remote_v4: Vec<RemoteV4>,
     video: Option<Mid>,
     channels: Vec<ChannelId>,
 }
@@ -165,7 +204,7 @@ struct Setup {
 struct Running {
     channel_count: usize,
     commands: mpsc::Sender<Command>,
-    waker: Waker,
+    waker: Arc<Waker>,
 }
 
 enum Step {
@@ -205,6 +244,7 @@ impl Session {
                 sockets: Vec::new(),
                 pending: None,
                 answered: false,
+                remote_v4: Vec::new(),
                 video: None,
                 channels: Vec::new(),
             }))),
@@ -212,8 +252,9 @@ impl Session {
         }
     }
 
-    /// Adds a TURN or STUN server. The session keeps them for relayed candidates, which this
-    /// version does not gather yet.
+    /// Adds a TURN server, which the session allocates a relayed candidate on once it starts. A
+    /// `stun:` server is kept but not used, because a server-reflexive candidate adds nothing for
+    /// a peer that answers checks from any address it sees.
     pub fn add_ice_server(&self, server: IceServer) {
         self.ice_servers.lock().unwrap().push(server);
     }
@@ -267,11 +308,21 @@ impl Session {
 
     /// Binds a socket on every local address and returns the offer with those host candidates.
     ///
-    /// The offer is complete when it returns, so it suits signaling without trickle ICE.
+    /// The offer is complete when it returns, so it suits signaling without trickle ICE. Relayed
+    /// candidates come after `start`, and the peer learns them from the checks that arrive from
+    /// them (RFC 8445 section 7.3.1.3), which suits a peer that answers checks rather than sends
+    /// its own, such as an ICE lite one.
     pub fn create_offer(&self) -> Result<String, Error> {
         let interfaces = self.config.interfaces;
+        let relay_only = self.config.relay_only;
+        let has_relay = self.ice_servers().iter().any(|s| ServerUrl::parse(&s.url).is_some());
         self.with_unoffered(|setup| {
-            for ip in net::local_addresses(interfaces)? {
+            let addresses = if relay_only {
+                Vec::new()
+            } else {
+                net::local_addresses(interfaces)?
+            };
+            for ip in addresses {
                 let Ok(socket) = net::bind(ip) else { continue };
                 let addr = socket.local_addr()?;
                 let Ok(candidate) = Candidate::host(addr, "udp") else {
@@ -280,7 +331,7 @@ impl Session {
                 setup.rtc.add_local_candidate(candidate);
                 setup.sockets.push(socket);
             }
-            if setup.sockets.is_empty() {
+            if setup.sockets.is_empty() && !has_relay {
                 return Err(Error::NoAddress);
             }
             let mut api = setup.rtc.sdp_api();
@@ -317,6 +368,7 @@ impl Session {
                 .accept_answer(pending, answer)
                 .map_err(|e| Error::Sdp(e.to_string()))?;
             setup.answered = true;
+            setup.remote_v4 = ipv4_candidates(sdp);
             Ok(())
         })
     }
@@ -339,12 +391,16 @@ impl Session {
         for (i, socket) in setup.sockets.iter_mut().enumerate() {
             poll.registry().register(socket, Token(i), Interest::READABLE)?;
         }
-        let waker = Waker::new(poll.registry(), WAKER)?;
+        let waker = Arc::new(Waker::new(poll.registry(), WAKER)?);
         let (commands, inbox) = mpsc::channel();
+        let servers = self.ice_servers();
+        let lookups = (commands.clone(), waker.clone());
         let thread = std::thread::Builder::new()
             .name("stream-session".into())
             .spawn(move || {
-                let mut io = Loop::new(setup, poll, inbox);
+                let mut io = Loop::new(setup, poll, inbox, &servers);
+                io.look_up_relays(lookups.0.clone(), lookups.1.clone());
+                io.look_up_nat64(lookups.0, lookups.1);
                 io.run(handler.as_mut());
             })?;
         *step = Step::Running(Running {
@@ -438,6 +494,14 @@ struct Loop {
     rtc: Rtc,
     sockets: Vec<UdpSocket>,
     addresses: Vec<SocketAddr>,
+    relays: Vec<Relay>,
+    remote_v4: Vec<RemoteV4>,
+    // The relayed candidate each relay added, withdrawn from ICE when the relay fails.
+    relayed: Vec<Option<Candidate>>,
+    deliveries: VecDeque<(usize, Delivery)>,
+    // The path of the last packet handed to str0m, which is where the media it accepts came from.
+    input_path: Option<Path>,
+    path: Option<Path>,
     poll: Poll,
     inbox: mpsc::Receiver<Command>,
     video: Option<Mid>,
@@ -449,16 +513,29 @@ struct Loop {
 }
 
 impl Loop {
-    fn new(setup: Setup, poll: Poll, inbox: mpsc::Receiver<Command>) -> Loop {
+    fn new(setup: Setup, poll: Poll, inbox: mpsc::Receiver<Command>, servers: &[IceServer]) -> Loop {
         let addresses = setup
             .sockets
             .iter()
             .map(|s| s.local_addr().expect("bound socket"))
             .collect();
+        let base = Instant::now();
+        let relays = servers
+            .iter()
+            .filter_map(|server| Some((server, ServerUrl::parse(&server.url)?)))
+            .enumerate()
+            .map(|(i, (server, url))| Relay::new(server, url, Token(RELAY_TOKENS + i), base))
+            .collect::<Vec<_>>();
         Loop {
+            relayed: vec![None; relays.len()],
             rtc: setup.rtc,
+            remote_v4: setup.remote_v4,
             sockets: setup.sockets,
             addresses,
+            relays,
+            deliveries: VecDeque::new(),
+            input_path: None,
+            path: None,
             poll,
             inbox,
             video: setup.video,
@@ -471,6 +548,13 @@ impl Loop {
     }
 
     fn run(&mut self, handler: &mut dyn Handler) {
+        self.serve(handler);
+        for relay in &mut self.relays {
+            relay.close(Instant::now());
+        }
+    }
+
+    fn serve(&mut self, handler: &mut dyn Handler) {
         self.set_state(handler, State::Checking);
         let mut events = Events::with_capacity(16);
         let mut ready = Vec::new();
@@ -490,6 +574,25 @@ impl Loop {
                     }
                     Command::RequestKeyframe => self.request_keyframe(Instant::now(), true),
                     Command::Stop => return self.close(handler),
+                    Command::Resolved { relay, addresses } => {
+                        let mut out = Vec::new();
+                        if let Some(r) = self.relays.get_mut(relay) {
+                            r.connect(&addresses, self.poll.registry(), Instant::now(), &mut out);
+                        }
+                        self.deliveries.extend(out.into_iter().map(|d| (relay, d)));
+                    }
+                    Command::Nat64(prefixes) => {
+                        let candidates = prefixes
+                            .iter()
+                            .flat_map(|p| self.remote_v4.iter().filter_map(|r| r.through(*p)))
+                            .collect::<Vec<_>>();
+                        for candidate in candidates {
+                            self.rtc.add_remote_candidate(candidate);
+                            if self.drain(handler).is_none() {
+                                return self.set_state(handler, State::Closed);
+                            }
+                        }
+                    }
                 }
                 let Some(next) = self.drain(handler) else {
                     return self.set_state(handler, State::Closed);
@@ -504,7 +607,20 @@ impl Loop {
                 return self.set_state(handler, State::Closed);
             }
             ready.clear();
-            ready.extend(events.iter().map(|e| e.token().0).filter(|i| *i < self.sockets.len()));
+            ready.extend(events.iter().map(|e| e.token().0));
+            for &token in &ready {
+                let Some(relay) = token.checked_sub(RELAY_TOKENS).filter(|r| *r < self.relays.len()) else {
+                    continue;
+                };
+                let mut out = Vec::new();
+                self.relays[relay].ready(self.poll.registry(), Instant::now(), &mut out);
+                self.deliveries.extend(out.into_iter().map(|d| (relay, d)));
+                let Some(next) = self.drain(handler) else {
+                    return self.set_state(handler, State::Closed);
+                };
+                deadline = next;
+            }
+            ready.retain(|i| *i < self.sockets.len());
             for &i in &ready {
                 loop {
                     let (n, source) = match self.sockets[i].recv_from(&mut buf) {
@@ -515,6 +631,7 @@ impl Loop {
                     let Ok(receive) = Receive::new(Protocol::Udp, source, self.addresses[i], &buf[..n]) else {
                         continue;
                     };
+                    self.input_path = Some(Path::Direct);
                     let _ = self.rtc.handle_input(Input::Receive(Instant::now(), receive));
                     let Some(next) = self.drain(handler) else {
                         return self.set_state(handler, State::Closed);
@@ -522,12 +639,28 @@ impl Loop {
                     deadline = next;
                 }
             }
-            if Instant::now() >= deadline {
-                let _ = self.rtc.handle_input(Input::Timeout(Instant::now()));
+            let now = Instant::now();
+            let mut relays_ran = false;
+            for (i, relay) in self.relays.iter_mut().enumerate() {
+                if relay.deadline().is_some_and(|at| at <= now) {
+                    let mut out = Vec::new();
+                    relay.timeout(self.poll.registry(), now, &mut out);
+                    self.deliveries.extend(out.into_iter().map(|d| (i, d)));
+                    relays_ran = true;
+                }
+            }
+            if now >= deadline || relays_ran {
+                if now >= deadline {
+                    let _ = self.rtc.handle_input(Input::Timeout(Instant::now()));
+                }
                 let Some(next) = self.drain(handler) else {
                     return self.set_state(handler, State::Closed);
                 };
                 deadline = next;
+            }
+            if self.stranded() {
+                self.set_state(handler, State::Failed);
+                return self.set_state(handler, State::Closed);
             }
         }
     }
@@ -535,7 +668,8 @@ impl Loop {
     /// Sends DTLS close_notify and the SCTP shutdown, so the sender learns at once that the
     /// viewer left, then reports `Closed`.
     fn close(&mut self, handler: &mut dyn Handler) {
-        if self.rtc.close().is_ok() {
+        let closed = self.rtc.close().is_ok();
+        if closed {
             let limit = Instant::now() + CLOSE_DRAIN;
             while let Some(deadline) = self.drain(handler) {
                 let now = Instant::now();
@@ -549,15 +683,122 @@ impl Loop {
         self.set_state(handler, State::Closed);
     }
 
-    /// Sends what str0m has queued and hands out its events. Returns when str0m next needs a
-    /// timeout, or `None` once the session is over.
+    /// Starts a lookup of every TURN server's name on a thread of its own, so a slow resolver
+    /// never holds up the direct path. Each lookup comes back as `Command::Resolved`.
+    fn look_up_relays(&self, commands: mpsc::Sender<Command>, waker: Arc<Waker>) {
+        for (relay, r) in self.relays.iter().enumerate() {
+            let (host, port) = (r.url.host.clone(), r.url.port);
+            let (commands, waker) = (commands.clone(), waker.clone());
+            let _ = std::thread::Builder::new()
+                .name("stream-turn-lookup".into())
+                .spawn(move || {
+                    let mut addresses: Vec<SocketAddr> = (host.as_str(), port)
+                        .to_socket_addrs()
+                        .map(Iterator::collect)
+                        .unwrap_or_default();
+                    // A server named by an IPv4 address, or by a name without DNS64, is reached
+                    // through NAT64 from a network with no IPv4 route.
+                    if !addresses.iter().any(|a| a.is_ipv6() || routable(*a)) {
+                        let synthesized = Prefix::discover()
+                            .into_iter()
+                            .flat_map(|p| {
+                                addresses.iter().filter_map(move |a| match a.ip() {
+                                    IpAddr::V4(v4) => Some(SocketAddr::new(p.synthesize(v4).into(), a.port())),
+                                    IpAddr::V6(_) => None,
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        addresses.extend(synthesized);
+                    }
+                    if commands.send(Command::Resolved { relay, addresses }).is_ok() {
+                        let _ = waker.wake();
+                    }
+                });
+        }
+    }
+
+    /// Looks for a NAT64 prefix on a thread of its own when the session has an IPv6 address and
+    /// the answer offers IPv4 candidates, which only NAT64 lets it reach from an IPv6-only
+    /// network. A prefix found comes back as `Command::Nat64`.
+    fn look_up_nat64(&self, commands: mpsc::Sender<Command>, waker: Arc<Waker>) {
+        if self.remote_v4.is_empty() || !self.addresses.iter().any(SocketAddr::is_ipv6) {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("stream-nat64-lookup".into())
+            .spawn(move || {
+                let prefixes = Prefix::discover();
+                if !prefixes.is_empty() && commands.send(Command::Nat64(prefixes)).is_ok() {
+                    let _ = waker.wake();
+                }
+            });
+    }
+
+    /// Hands one thing a relay delivered to str0m, a new relayed candidate or a peer's packet.
+    fn deliver(&mut self, relay: usize, delivery: Delivery) {
+        match delivery {
+            Delivery::Allocated { relayed, local } => {
+                if let Ok(candidate) = Candidate::relayed(relayed, local, "udp") {
+                    self.relayed[relay] = self.rtc.add_local_candidate(candidate).cloned();
+                }
+            }
+            Delivery::Data { peer, data } => {
+                self.input_path = Some(Path::Relay(self.relays[relay].url.transport));
+                if let Ok(receive) = Receive::new(Protocol::Udp, peer, relayed_address(&self.relays[relay]), &data) {
+                    let _ = self.rtc.handle_input(Input::Receive(Instant::now(), receive));
+                }
+            }
+        }
+    }
+
+    /// Whether the peer is out of reach, with no direct path and every relay failed.
+    fn stranded(&self) -> bool {
+        self.sockets.is_empty() && self.relays.iter().all(|r| r.failed)
+    }
+
+    /// Reports the path of the input str0m just accepted media or channel data from, once per
+    /// change of path.
+    fn arrived_over(&mut self, handler: &mut dyn Handler) {
+        let Some(path) = self.input_path else { return };
+        if self.path != Some(path) {
+            self.path = Some(path);
+            handler.path(path);
+        }
+    }
+
+    /// Sends what str0m has queued and hands out its events, then feeds it what relays delivered,
+    /// one input at a time with a full drain after each. Returns when str0m next needs a timeout,
+    /// or `None` once the session is over.
     fn drain(&mut self, handler: &mut dyn Handler) -> Option<Instant> {
+        loop {
+            let deadline = self.poll_output(handler)?;
+            let dead = (0..self.relays.len()).find(|&i| self.relays[i].failed && self.relayed[i].is_some());
+            if let Some(candidate) = dead.and_then(|i| self.relayed[i].take()) {
+                self.rtc.direct_api().invalidate_candidate(&candidate);
+                continue;
+            }
+            match self.deliveries.pop_front() {
+                Some((relay, delivery)) => self.deliver(relay, delivery),
+                None => {
+                    let relays = self.relays.iter().filter_map(Relay::deadline);
+                    return Some(relays.fold(deadline, Instant::min));
+                }
+            }
+        }
+    }
+
+    /// Polls str0m until it asks for a timeout, sending its packets and handing out its events.
+    fn poll_output(&mut self, handler: &mut dyn Handler) -> Option<Instant> {
         loop {
             match self.rtc.poll_output() {
                 Ok(Output::Timeout(deadline)) => return self.rtc.is_alive().then_some(deadline),
                 Ok(Output::Transmit(transmit)) => {
                     if let Some(i) = self.addresses.iter().position(|a| *a == transmit.source) {
                         let _ = self.sockets[i].send_to(&transmit.contents, transmit.destination);
+                    } else if let Some(i) = self.relays.iter().position(|r| r.relayed == Some(transmit.source)) {
+                        let mut out = Vec::new();
+                        self.relays[i].send(transmit.destination, &transmit.contents, Instant::now(), &mut out);
+                        self.deliveries.extend(out.into_iter().map(|d| (i, d)));
                     }
                 }
                 Ok(Output::Event(event)) => self.event(event, handler),
@@ -586,6 +827,7 @@ impl Loop {
                 self.set_state(handler, State::Connected)
             }
             Event::MediaData(data) if Some(data.mid) == self.video => {
+                self.arrived_over(handler);
                 let keyframe = data.is_keyframe();
                 if !data.contiguous {
                     self.awaiting_keyframe = true;
@@ -609,6 +851,7 @@ impl Loop {
                 }
             }
             Event::ChannelData(data) => {
+                self.arrived_over(handler);
                 if let Some(index) = self.channels.iter().position(|c| *c == data.id) {
                     handler.channel_data(index, &data.data, data.binary);
                 }
@@ -645,6 +888,62 @@ impl Loop {
             self.last_keyframe_request = Some(now);
         }
     }
+}
+
+/// A candidate from the answer with an IPv4 address, kept as its SDP fields so a synthesized
+/// copy keeps its priority and type.
+struct RemoteV4 {
+    fields: Vec<String>,
+    ip: Ipv4Addr,
+}
+
+impl RemoteV4 {
+    /// The candidate with its address moved under a NAT64 prefix.
+    fn through(&self, prefix: Prefix) -> Option<Candidate> {
+        let mut fields = self.fields.clone();
+        fields[4] = prefix.synthesize(self.ip).to_string();
+        Candidate::from_sdp_string(&format!("candidate:{}", fields.join(" "))).ok()
+    }
+}
+
+/// The IPv4 UDP candidates for the first component in an SDP, from its `a=candidate` lines
+/// (RFC 8839 section 5.1).
+fn ipv4_candidates(sdp: &str) -> Vec<RemoteV4> {
+    let mut out: Vec<RemoteV4> = Vec::new();
+    for line in sdp.lines() {
+        let Some(attribute) = line.trim().strip_prefix("a=candidate:") else {
+            continue;
+        };
+        let fields: Vec<String> = attribute.split_whitespace().map(str::to_owned).collect();
+        let [_, component, transport, _, address, ..] = &fields[..] else {
+            continue;
+        };
+        if component.parse::<u16>() != Ok(1) || !transport.eq_ignore_ascii_case("udp") {
+            continue;
+        }
+        let Ok(ip) = address.parse::<Ipv4Addr>() else { continue };
+        if !ip.is_unspecified() && !out.iter().any(|r| r.fields == fields) {
+            out.push(RemoteV4 { fields, ip });
+        }
+    }
+    out
+}
+
+/// Whether the host has a route to `address`. Connecting a UDP socket asks the routing table and
+/// sends nothing.
+fn routable(address: SocketAddr) -> bool {
+    let any = if address.is_ipv4() {
+        SocketAddr::from(([0, 0, 0, 0], 0))
+    } else {
+        SocketAddr::from(([0u16; 8], 0))
+    };
+    std::net::UdpSocket::bind(any).and_then(|s| s.connect(address)).is_ok()
+}
+
+/// The relayed address a relay's packets arrive at, which is where str0m's relayed candidate
+/// expects them.
+fn relayed_address(relay: &Relay) -> SocketAddr {
+    relay.relayed.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)))
 }
 
 /// Whether an access unit's first IDR slice starts at macroblock 0, so the picture is whole from

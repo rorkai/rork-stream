@@ -1,0 +1,13 @@
+# DNS64 for the IPv6-only network. The names have only IPv4 addresses, so every IPv6 answer is
+# synthesized under the NAT64 prefix, ipv4only.arpa's included (RFC 7050).
+. {
+    dns64 {
+        prefix fd00:6464::/96
+    }
+    hosts {
+        172.30.2.3 sender.test
+        172.30.2.2 turn.test
+        192.0.0.170 ipv4only.arpa
+        192.0.0.171 ipv4only.arpa
+    }
+}

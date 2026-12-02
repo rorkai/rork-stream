@@ -11,7 +11,8 @@ struct RorkStreamSizeLinkedApp: App {
     }
 
     private static func useLibrary() -> String {
-        let session = StreamSession(interfaces: .loopback)
+        let session = StreamSession(interfaces: .loopback, relayOnly: true)
+        try? session.addICEServer(url: "turns:turn.invalid", username: "user", credential: "password")
         try? session.addVideo()
         try? session.addAudio()
         let channel = try? session.addChannel(label: "input", ordered: false, maxRetransmits: 0)
