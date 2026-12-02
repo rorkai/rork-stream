@@ -4,8 +4,9 @@
 //! Usage: `receive <http://host:port/offer> [--turn URL USER PASSWORD]... [--relay-only]
 //! [--loopback] [--seconds N] [--reconnect]`.
 //!
-//! With `--reconnect` it restarts ICE through `PATCH` on the same URL when the host's addresses
-//! change or the session reports `Disconnected`, as an app does on a change of network.
+//! With `--reconnect` it restarts ICE through a `PATCH` to the session URL from the answer's
+//! `Location` when the host's addresses change or the session reports `Disconnected`, as an app
+//! does on a change of network.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -81,8 +82,9 @@ fn main() {
     session.add_video().expect("video section");
     let started = Instant::now();
     let offer = session.create_offer().expect("offer");
-    let answer = exchange("POST", "201", &url, &offer);
+    let (answer, location) = exchange("POST", "201", &url, &offer);
     session.apply_answer(&answer).expect("answer");
+    let session_url = location.map(|path| resolve(&url, &path));
     let (sender, seen) = mpsc::channel();
     session.start(Box::new(Report(sender))).expect("start");
 
@@ -118,10 +120,10 @@ fn main() {
         }
         if let Some(reason) = restart_due.take() {
             println!("{:8.1} ms  restart, {reason}", ms(Instant::now()));
+            let url = session_url.as_deref().expect("a Location in the answer");
             let offer = session.restart_ice(relay_only).expect("restart offer");
-            session
-                .apply_answer(&exchange("PATCH", "200", &url, &offer))
-                .expect("restart answer");
+            let (answer, _) = exchange("PATCH", "200", url, &offer);
+            session.apply_answer(&answer).expect("restart answer");
         }
     }
     session.stop();
@@ -152,12 +154,26 @@ fn host_addresses() -> Vec<std::net::IpAddr> {
     addresses
 }
 
-/// Sends the offer with `method` and returns the answer's body, for a plain `http://` URL.
-fn exchange(method: &str, status: &str, url: &str, offer: &str) -> String {
+/// Splits a plain `http://` URL into its authority and path.
+fn split(url: &str) -> (&str, String) {
     let rest = url.strip_prefix("http://").expect("an http:// URL");
-    let (authority, path) = rest
-        .split_once('/')
-        .map_or((rest, "/".to_owned()), |(a, p)| (a, format!("/{p}")));
+    rest.split_once('/')
+        .map_or((rest, "/".to_owned()), |(a, p)| (a, format!("/{p}")))
+}
+
+/// The URL a `Location` header names, which may be a path on the same server.
+fn resolve(url: &str, location: &str) -> String {
+    if location.starts_with('/') {
+        format!("http://{}{location}", split(url).0)
+    } else {
+        location.to_owned()
+    }
+}
+
+/// Sends the offer with `method` and returns the answer's body and `Location` header, for a plain
+/// `http://` URL.
+fn exchange(method: &str, status: &str, url: &str, offer: &str) -> (String, Option<String>) {
+    let (authority, path) = split(url);
     let mut stream = TcpStream::connect(authority).expect("connect to the offer URL");
     write!(
         stream,
@@ -173,5 +189,9 @@ fn exchange(method: &str, status: &str, url: &str, offer: &str) -> String {
         "the server answered {}",
         head.lines().next().unwrap_or("")
     );
-    body.to_owned()
+    let location = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("location").then(|| value.trim().to_owned())
+    });
+    (body.to_owned(), location)
 }

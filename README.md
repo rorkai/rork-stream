@@ -77,7 +77,8 @@ When the network changes or the path fails, `restart_ice` returns an offer that 
 Media keeps flowing on the old path until then. The session then binds sockets on the addresses
 the host has at that moment, allocates on every TURN server again and checks the new pairs.
 Noticing the change is the caller's, such as through `NWPathMonitor` on Apple platforms, because
-so is signaling. `restart_ice(true)` reconnects through the relays alone.
+so is signaling. `restart_ice(true)` reconnects through the relays alone. Calling `restart_ice`
+again before the answer replaces the earlier offer, and only the latest offer's answer applies.
 
 `start` returns before ICE, DTLS and SCTP are up. Send on a channel once the handler's
 `channel_open` has reported it, because a message sent earlier is dropped.
@@ -193,9 +194,9 @@ arguments `-connect <URL> -touches YES -report-after <seconds>` run the session 
 print its numbers as one `METRICS` line. `-turn <URL> -turn-username <name> -turn-credential
 <password>` adds a TURN server and `-relay-only YES` uses only it, such as the lab's coturn after
 `scripts/net-lab/turn.sh --keep`. When the device's network changes or the session reports
-`disconnected`, the app restarts ICE with a `PATCH` of a new offer to the same URL, which the dev
-server answers for the running session, and the `METRICS` line counts the restarts and the
-longest gap between frames.
+`disconnected`, the app restarts ICE with a `PATCH` of a new offer to the session URL the dev
+server gave in `Location`, trying three times, and the `METRICS` line counts the restarts and
+the longest gap between frames.
 
 ## Measured
 

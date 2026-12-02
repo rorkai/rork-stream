@@ -1,8 +1,8 @@
 #!/bin/sh
 # Changes a streaming client's network partway through and prints which path media took before
 # and after, the longest gap between frames and the frame rate. The client restarts ICE when
-# its addresses change. It fails when a case ends on another path, goes a second without a
-# frame or streams below 55 fps.
+# its addresses change. It fails when a case starts or ends on another path, never restarts,
+# goes a second without a frame or streams below 55 fps.
 #
 # Usage: scripts/net-lab/roam.sh
 #
@@ -35,8 +35,18 @@ roam() {
     cat "$state/roam.log"
 }
 
-# Fails the case before it when a gap between frames reached a second.
-gaps_under_a_second() {
+# Fails the case before it when media did not start on path $1, no restart happened or a gap
+# between frames reached a second.
+roamed_from() {
+    first=$(printf '%s\n' "$out" | sed -n 's/.*path //p' | head -1)
+    if [ "$first" != "$1" ]; then
+        echo "FAILED: expected to start on $1, started on ${first:-none}"
+        failures=$((failures + 1))
+    fi
+    if ! printf '%s\n' "$out" | grep -q ' restart, '; then
+        echo "FAILED: no restart"
+        failures=$((failures + 1))
+    fi
     gap=$(printf '%s\n' "$out" | sed -n 's/.*longest gap \([0-9]*\) ms$/\1/p')
     if [ "${gap:-1000}" -ge 1000 ]; then
         echo "FAILED: a gap of ${gap:-unknown} ms"
@@ -46,8 +56,8 @@ gaps_under_a_second() {
 
 echo "== direct path lost, reconnects through the relay"
 check 'Relay(Udp)' roam client2 disconnect
-gaps_under_a_second
+roamed_from Direct
 echo "== direct path gained, moves off the relay"
 check 'Direct' roam client connect
-gaps_under_a_second
+roamed_from 'Relay(Udp)'
 finish

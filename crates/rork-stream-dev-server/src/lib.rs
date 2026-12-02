@@ -8,7 +8,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -126,10 +126,12 @@ pub struct Sender {
     video: Arc<Video>,
     ip: IpAddr,
     current: Mutex<Option<Current>>,
+    sessions: AtomicU64,
 }
 
-/// The running session, with its stop flag and the way to hand it a restart offer.
+/// The running session, with its number, its stop flag and the way to hand it a restart offer.
 struct Current {
+    id: u64,
     stop: Arc<AtomicBool>,
     restarts: mpsc::Sender<Restart>,
 }
@@ -144,11 +146,17 @@ impl Sender {
             video: Arc::new(video),
             ip,
             current: Mutex::new(None),
+            sessions: AtomicU64::new(0),
         })
     }
 
     /// Answers `offer`, ends the previous session and starts a new one on its own thread.
     pub fn answer(&self, offer: &str) -> io::Result<String> {
+        self.open(offer).map(|(_, answer)| answer)
+    }
+
+    /// Answers `offer` like [`Sender::answer`] and returns the new session's number too.
+    fn open(&self, offer: &str) -> io::Result<(u64, String)> {
         let offer = SdpOffer::from_sdp_string(offer).map_err(invalid)?;
         let mut rtc = Rtc::builder()
             .set_ice_lite(true)
@@ -164,7 +172,9 @@ impl Sender {
 
         let stop = Arc::new(AtomicBool::new(false));
         let (restarts, inbox) = mpsc::channel();
+        let id = self.sessions.fetch_add(1, Ordering::Relaxed) + 1;
         let current = Current {
+            id,
             stop: stop.clone(),
             restarts,
         };
@@ -175,18 +185,25 @@ impl Sender {
         std::thread::Builder::new()
             .name("sender-session".into())
             .spawn(move || run(rtc, socket, local, &video, &stop, &inbox))?;
-        Ok(answer.to_sdp_string())
+        Ok((id, answer.to_sdp_string()))
     }
 
     /// Answers an offer for the running session, which restarts ICE with the receiver's new
     /// credentials and keeps the media going.
     pub fn restart(&self, offer: &str) -> io::Result<String> {
+        self.restart_session(None, offer)
+    }
+
+    /// Restarts the running session if it is session `id`, or whichever runs without one, so a
+    /// late restart from a viewer that has since reconnected cannot reach its new session.
+    fn restart_session(&self, id: Option<u64>, offer: &str) -> io::Result<String> {
         let (reply, answer) = mpsc::channel();
         let sent = self
             .current
             .lock()
             .unwrap()
             .as_ref()
+            .filter(|c| id.is_none_or(|id| c.id == id))
             .map(|c| c.restarts.send((offer.to_owned(), reply)));
         if !matches!(sent, Some(Ok(()))) {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no session is running"));
@@ -197,8 +214,8 @@ impl Sender {
     }
 
     /// Serves `POST /offer` with an SDP offer as the body and answers `201 Created` with the SDP
-    /// answer, in the manner of WHEP (RFC 9725) without its resource URL. `PATCH /offer` with an
-    /// offer that restarts ICE answers `200 OK` for the running session.
+    /// answer and the session's URL in `Location`, in the manner of WHEP (RFC 9725). A `PATCH` of
+    /// an offer that restarts ICE to that URL answers `200 OK` while the session still runs.
     pub fn serve(self: Arc<Self>, listener: TcpListener) {
         for stream in listener.incoming().flatten() {
             let sender = self.clone();
@@ -227,38 +244,51 @@ impl Sender {
             }
         }
         let mut stream = stream;
-        let restart = request_line.starts_with("PATCH /offer ");
-        if !restart && !request_line.starts_with("POST /offer ") {
-            return respond(&mut stream, "404 Not Found", "text/plain", "not found\n");
+        let session = request_line
+            .strip_prefix("PATCH /session/")
+            .and_then(|rest| rest.split_once(' '))
+            .and_then(|(id, _)| id.parse::<u64>().ok());
+        if session.is_none() && !request_line.starts_with("POST /offer ") {
+            return respond(&mut stream, "404 Not Found", "text/plain", "", "not found\n");
         }
         if length > MAX_OFFER_BYTES {
-            return respond(&mut stream, "413 Content Too Large", "text/plain", "offer too large\n");
+            return respond(
+                &mut stream,
+                "413 Content Too Large",
+                "text/plain",
+                "",
+                "offer too large\n",
+            );
         }
         let mut body = vec![0; length];
         reader.read_exact(&mut body)?;
         let offer = String::from_utf8_lossy(&body);
-        match (
-            restart,
-            if restart {
-                self.restart(&offer)
-            } else {
-                self.answer(&offer)
-            },
-        ) {
-            (false, Ok(answer)) => respond(&mut stream, "201 Created", "application/sdp", &answer),
-            (true, Ok(answer)) => respond(&mut stream, "200 OK", "application/sdp", &answer),
-            (_, Err(e)) if e.kind() == io::ErrorKind::NotFound => {
-                respond(&mut stream, "404 Not Found", "text/plain", &format!("{e}\n"))
+        let result = match session {
+            Some(id) => self.restart_session(Some(id), &offer).map(|answer| (None, answer)),
+            None => self.open(&offer).map(|(id, answer)| (Some(id), answer)),
+        };
+        match result {
+            Ok((Some(id), answer)) => respond(
+                &mut stream,
+                "201 Created",
+                "application/sdp",
+                &format!("Location: /session/{id}\r\n"),
+                &answer,
+            ),
+            Ok((None, answer)) => respond(&mut stream, "200 OK", "application/sdp", "", &answer),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                respond(&mut stream, "404 Not Found", "text/plain", "", &format!("{e}\n"))
             }
-            (_, Err(e)) => respond(&mut stream, "400 Bad Request", "text/plain", &format!("{e}\n")),
+            Err(e) => respond(&mut stream, "400 Bad Request", "text/plain", "", &format!("{e}\n")),
         }
     }
 }
 
-fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &str) -> io::Result<()> {
+/// Writes a response. `headers` holds any further header lines, each ending in CRLF.
+fn respond(stream: &mut TcpStream, status: &str, kind: &str, headers: &str, body: &str) -> io::Result<()> {
     write!(
         stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
 }

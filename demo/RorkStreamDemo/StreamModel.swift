@@ -6,9 +6,9 @@ import RorkStream
 
 /// Connects to a stream server, shows its video and measures the session.
 ///
-/// Signaling is one `POST` of the offer that answers `201` with the SDP answer. When the network
-/// changes or the session reports `disconnected`, the model restarts ICE with a `PATCH` of a new
-/// offer to the same URL, which answers `200`. Touches go out
+/// Signaling is one `POST` of the offer that answers `201` with the SDP answer and the session's
+/// URL in `Location`. When the network changes or the session reports `disconnected`, the model
+/// restarts ICE with a `PATCH` of a new offer to that URL, which answers `200`. Touches go out
 /// on the `input` channel as `seq u32 | sent ms u32 | phase u8 | x u16 | y u16`, all big-endian,
 /// and the server echoes them, which gives the round trip.
 @MainActor
@@ -36,12 +36,13 @@ final class StreamModel {
     private var input: StreamSession.Channel?
     private var inputOpen = false
     private var receiver: Receiver?
-    private var offerURL: URL?
+    private var sessionURL: URL?
     private var relayOnly = false
     private var monitor: NWPathMonitor?
     private var network: NWPath?
     private var restarting = false
     private var restartAgain = false
+    private var lastRestart: ContinuousClock.Instant?
     private var started = ContinuousClock.now
     private var sequence: UInt32 = 0
     private var outstanding: [UInt32: UInt32] = [:]
@@ -80,9 +81,10 @@ final class StreamModel {
             let posted = ContinuousClock.now
             let (body, response) = try await URLSession.shared.data(for: request)
             guard id == attempt else { return }
-            guard (response as? HTTPURLResponse)?.statusCode == 201 else {
+            guard let response = response as? HTTPURLResponse, response.statusCode == 201 else {
                 throw URLError(.badServerResponse)
             }
+            let location = response.value(forHTTPHeaderField: "Location").flatMap { URL(string: $0, relativeTo: url) }
             metrics.exchange = ContinuousClock.now - posted
             try session.applyAnswer(String(decoding: body, as: UTF8.self))
             let receiver = Receiver(model: self, session: session, attempt: id)
@@ -90,7 +92,7 @@ final class StreamModel {
             self.receiver = receiver
             self.session = session
             self.input = input
-            offerURL = url
+            sessionURL = location?.absoluteURL
             relayOnly = relay?.only ?? false
             watchNetwork(attempt: id)
         } catch {
@@ -107,6 +109,8 @@ final class StreamModel {
         network = nil
         restarting = false
         restartAgain = false
+        lastRestart = nil
+        sessionURL = nil
         session?.stop()
         session = nil
         receiver = nil
@@ -136,10 +140,10 @@ final class StreamModel {
         restartICE(because: "network changed", attempt: id)
     }
 
-    /// Sends a new offer that restarts ICE and applies the answer. A restart asked for while one
-    /// runs follows it.
+    /// Sends a new offer that restarts ICE and applies the answer, trying three times with a
+    /// growing pause when the request fails. A restart asked for while one runs follows it.
     private func restartICE(because reason: String, attempt id: Int) {
-        guard id == attempt, let session, let offerURL else { return }
+        guard id == attempt, let session, let sessionURL else { return }
         guard !restarting else {
             restartAgain = true
             return
@@ -148,27 +152,48 @@ final class StreamModel {
         metrics.restarts += 1
         print("RESTART \(reason)")
         Task {
-            do {
-                let offer = try session.restartICE(relayOnly: relayOnly)
-                var request = URLRequest(url: offerURL)
-                request.httpMethod = "PATCH"
-                request.setValue("application/sdp", forHTTPHeaderField: "Content-Type")
-                request.httpBody = Data(offer.utf8)
-                let (body, response) = try await URLSession.shared.data(for: request)
+            for pause in [Duration.zero, .milliseconds(500), .seconds(2)] {
+                try? await Task.sleep(for: pause)
                 guard id == attempt else { return }
-                guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-                    throw URLError(.badServerResponse)
+                do {
+                    try await restartOnce(session, at: sessionURL, attempt: id)
+                    lastRestart = .now
+                    break
+                } catch RestartError.sessionGone {
+                    print("RESTART failed: the server has no such session")
+                    break
+                } catch {
+                    guard id == attempt else { return }
+                    print("RESTART failed: \(error)")
                 }
-                try session.applyAnswer(String(decoding: body, as: UTF8.self))
-            } catch {
-                guard id == attempt else { return }
-                print("RESTART failed: \(error)")
             }
+            guard id == attempt else { return }
             restarting = false
             if restartAgain {
                 restartAgain = false
                 restartICE(because: "change during a restart", attempt: id)
             }
+        }
+    }
+
+    private enum RestartError: Error {
+        case sessionGone
+    }
+
+    /// One `PATCH` of a restart offer. Each try makes a new offer, because a request that failed
+    /// may still have reached the server with the previous one.
+    private func restartOnce(_ session: StreamSession, at url: URL, attempt id: Int) async throws {
+        let offer = try session.restartICE(relayOnly: relayOnly)
+        var request = URLRequest(url: url)
+        request.httpMethod = "PATCH"
+        request.setValue("application/sdp", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(offer.utf8)
+        let (body, response) = try await URLSession.shared.data(for: request)
+        guard id == attempt else { return }
+        switch (response as? HTTPURLResponse)?.statusCode {
+        case 200: try session.applyAnswer(String(decoding: body, as: UTF8.self))
+        case 404: throw RestartError.sessionGone
+        default: throw URLError(.badServerResponse)
         }
     }
 
@@ -204,7 +229,10 @@ final class StreamModel {
     fileprivate func changed(_ state: StreamSession.State, attempt id: Int) {
         guard id == attempt else { return }
         status = .state(state)
-        if state == .disconnected {
+        // ICE can report the old path as disconnected just after a restart, before the new
+        // checks finish, and restarting again then would only start the checks over.
+        let settling = lastRestart.map { ContinuousClock.now - $0 < .seconds(2) } ?? false
+        if state == .disconnected, !settling {
             restartICE(because: "disconnected", attempt: id)
         }
         if state == .connected, metrics.connectedAfter == nil {
