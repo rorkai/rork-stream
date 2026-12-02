@@ -1,11 +1,14 @@
 import CoreMedia
 import Foundation
+import Network
 import Observation
 import RorkStream
 
 /// Connects to a stream server, shows its video and measures the session.
 ///
-/// Signaling is one `POST` of the offer that answers `201` with the SDP answer. Touches go out
+/// Signaling is one `POST` of the offer that answers `201` with the SDP answer. When the network
+/// changes or the session reports `disconnected`, the model restarts ICE with a `PATCH` of a new
+/// offer to the same URL, which answers `200`. Touches go out
 /// on the `input` channel as `seq u32 | sent ms u32 | phase u8 | x u16 | y u16`, all big-endian,
 /// and the server echoes them, which gives the round trip.
 @MainActor
@@ -33,6 +36,12 @@ final class StreamModel {
     private var input: StreamSession.Channel?
     private var inputOpen = false
     private var receiver: Receiver?
+    private var offerURL: URL?
+    private var relayOnly = false
+    private var monitor: NWPathMonitor?
+    private var network: NWPath?
+    private var restarting = false
+    private var restartAgain = false
     private var started = ContinuousClock.now
     private var sequence: UInt32 = 0
     private var outstanding: [UInt32: UInt32] = [:]
@@ -81,6 +90,9 @@ final class StreamModel {
             self.receiver = receiver
             self.session = session
             self.input = input
+            offerURL = url
+            relayOnly = relay?.only ?? false
+            watchNetwork(attempt: id)
         } catch {
             guard id == attempt else { return }
             status = .failed(String(describing: error))
@@ -90,6 +102,11 @@ final class StreamModel {
     /// Stops the session, or abandons the one being set up.
     func disconnect() {
         attempt += 1
+        monitor?.cancel()
+        monitor = nil
+        network = nil
+        restarting = false
+        restartAgain = false
         session?.stop()
         session = nil
         receiver = nil
@@ -98,6 +115,60 @@ final class StreamModel {
         outstanding = [:]
         if status != .idle, !isFailed {
             status = .idle
+        }
+    }
+
+    /// Restarts ICE whenever the device's network changes, such as from Wi-Fi to cellular.
+    private func watchNetwork(attempt id: Int) {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            Task { @MainActor in self?.networkChanged(to: path, attempt: id) }
+        }
+        monitor.start(queue: .main)
+        self.monitor = monitor
+    }
+
+    private func networkChanged(to path: NWPath, attempt id: Int) {
+        guard id == attempt else { return }
+        let previous = network
+        network = path
+        guard let previous, previous != path, path.status == .satisfied else { return }
+        restartICE(because: "network changed", attempt: id)
+    }
+
+    /// Sends a new offer that restarts ICE and applies the answer. A restart asked for while one
+    /// runs follows it.
+    private func restartICE(because reason: String, attempt id: Int) {
+        guard id == attempt, let session, let offerURL else { return }
+        guard !restarting else {
+            restartAgain = true
+            return
+        }
+        restarting = true
+        metrics.restarts += 1
+        print("RESTART \(reason)")
+        Task {
+            do {
+                let offer = try session.restartICE(relayOnly: relayOnly)
+                var request = URLRequest(url: offerURL)
+                request.httpMethod = "PATCH"
+                request.setValue("application/sdp", forHTTPHeaderField: "Content-Type")
+                request.httpBody = Data(offer.utf8)
+                let (body, response) = try await URLSession.shared.data(for: request)
+                guard id == attempt else { return }
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                    throw URLError(.badServerResponse)
+                }
+                try session.applyAnswer(String(decoding: body, as: UTF8.self))
+            } catch {
+                guard id == attempt else { return }
+                print("RESTART failed: \(error)")
+            }
+            restarting = false
+            if restartAgain {
+                restartAgain = false
+                restartICE(because: "change during a restart", attempt: id)
+            }
         }
     }
 
@@ -133,6 +204,9 @@ final class StreamModel {
     fileprivate func changed(_ state: StreamSession.State, attempt id: Int) {
         guard id == attempt else { return }
         status = .state(state)
+        if state == .disconnected {
+            restartICE(because: "disconnected", attempt: id)
+        }
         if state == .connected, metrics.connectedAfter == nil {
             metrics.connectedAfter = ContinuousClock.now - started
         }
@@ -197,11 +271,16 @@ struct Metrics {
     /// The path media took last.
     var path: StreamSession.Path?
     var lastFrameClock: ContinuousClock.Instant?
+    var longestGap = Duration.zero
+    var restarts = 0
 
     mutating func record(decode: Duration) {
         let now = ContinuousClock.now
         if firstFrameClock == nil {
             firstFrameClock = now
+        }
+        if let last = lastFrameClock {
+            longestGap = max(longestGap, now - last)
         }
         lastFrameClock = now
         frames += 1
@@ -239,7 +318,8 @@ struct Metrics {
         "decodeMs":\(String(format: "%.2f", averageDecodeMilliseconds)),"touches":\(touchesSent),\
         "echoes":\(echoes.count),"echoP50Ms":\(echoPercentile(0.5).map(String.init) ?? "null"),\
         "echoP95Ms":\(echoPercentile(0.95).map(String.init) ?? "null"),\
-        "path":\(path.map { "\"\($0)\"" } ?? "null")}
+        "path":\(path.map { "\"\($0)\"" } ?? "null"),"restarts":\(restarts),\
+        "longestGapMs":\(ms(frames > 1 ? longestGap : nil))}
         """
     }
 }

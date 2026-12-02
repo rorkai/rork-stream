@@ -3,12 +3,13 @@
 //! It answers an offer as an ICE-lite peer (RFC 8445 section 2.5) with one host candidate,
 //! sends a looped H.264 file or synthetic access units at a fixed frame rate, jumps to the next
 //! key frame when the receiver asks for one, and echoes every data channel message back on the
-//! channel it came from. One viewer at a time: a new offer ends the previous session.
+//! channel it came from. One viewer at a time: a new offer ends the previous session, and an
+//! offer that restarts ICE goes to the running one.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use str0m::change::SdpOffer;
@@ -124,8 +125,17 @@ const MAX_OFFER_BYTES: usize = 64 * 1024;
 pub struct Sender {
     video: Arc<Video>,
     ip: IpAddr,
-    current: Mutex<Option<Arc<AtomicBool>>>,
+    current: Mutex<Option<Current>>,
 }
+
+/// The running session, with its stop flag and the way to hand it a restart offer.
+struct Current {
+    stop: Arc<AtomicBool>,
+    restarts: mpsc::Sender<Restart>,
+}
+
+/// An offer that restarts ICE, and where its answer goes.
+type Restart = (String, mpsc::Sender<io::Result<String>>);
 
 impl Sender {
     /// A sender whose sessions bind and advertise `ip`.
@@ -153,18 +163,42 @@ impl Sender {
         let answer = rtc.sdp_api().accept_offer(offer).map_err(invalid)?;
 
         let stop = Arc::new(AtomicBool::new(false));
-        if let Some(previous) = self.current.lock().unwrap().replace(stop.clone()) {
-            previous.store(true, Ordering::Relaxed);
+        let (restarts, inbox) = mpsc::channel();
+        let current = Current {
+            stop: stop.clone(),
+            restarts,
+        };
+        if let Some(previous) = self.current.lock().unwrap().replace(current) {
+            previous.stop.store(true, Ordering::Relaxed);
         }
         let video = self.video.clone();
         std::thread::Builder::new()
             .name("sender-session".into())
-            .spawn(move || run(rtc, socket, local, &video, &stop))?;
+            .spawn(move || run(rtc, socket, local, &video, &stop, &inbox))?;
         Ok(answer.to_sdp_string())
     }
 
+    /// Answers an offer for the running session, which restarts ICE with the receiver's new
+    /// credentials and keeps the media going.
+    pub fn restart(&self, offer: &str) -> io::Result<String> {
+        let (reply, answer) = mpsc::channel();
+        let sent = self
+            .current
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.restarts.send((offer.to_owned(), reply)));
+        if !matches!(sent, Some(Ok(()))) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no session is running"));
+        }
+        answer
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the session did not answer"))?
+    }
+
     /// Serves `POST /offer` with an SDP offer as the body and answers `201 Created` with the SDP
-    /// answer, in the manner of WHEP (RFC 9725) without its resource URL.
+    /// answer, in the manner of WHEP (RFC 9725) without its resource URL. `PATCH /offer` with an
+    /// offer that restarts ICE answers `200 OK` for the running session.
     pub fn serve(self: Arc<Self>, listener: TcpListener) {
         for stream in listener.incoming().flatten() {
             let sender = self.clone();
@@ -193,7 +227,8 @@ impl Sender {
             }
         }
         let mut stream = stream;
-        if !request_line.starts_with("POST /offer ") {
+        let restart = request_line.starts_with("PATCH /offer ");
+        if !restart && !request_line.starts_with("POST /offer ") {
             return respond(&mut stream, "404 Not Found", "text/plain", "not found\n");
         }
         if length > MAX_OFFER_BYTES {
@@ -201,9 +236,21 @@ impl Sender {
         }
         let mut body = vec![0; length];
         reader.read_exact(&mut body)?;
-        match self.answer(&String::from_utf8_lossy(&body)) {
-            Ok(answer) => respond(&mut stream, "201 Created", "application/sdp", &answer),
-            Err(e) => respond(&mut stream, "400 Bad Request", "text/plain", &format!("{e}\n")),
+        let offer = String::from_utf8_lossy(&body);
+        match (
+            restart,
+            if restart {
+                self.restart(&offer)
+            } else {
+                self.answer(&offer)
+            },
+        ) {
+            (false, Ok(answer)) => respond(&mut stream, "201 Created", "application/sdp", &answer),
+            (true, Ok(answer)) => respond(&mut stream, "200 OK", "application/sdp", &answer),
+            (_, Err(e)) if e.kind() == io::ErrorKind::NotFound => {
+                respond(&mut stream, "404 Not Found", "text/plain", &format!("{e}\n"))
+            }
+            (_, Err(e)) => respond(&mut stream, "400 Bad Request", "text/plain", &format!("{e}\n")),
         }
     }
 }
@@ -220,7 +267,14 @@ fn invalid(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
 }
 
-fn run(mut rtc: Rtc, socket: UdpSocket, local: SocketAddr, video: &Video, stop: &AtomicBool) {
+fn run(
+    mut rtc: Rtc,
+    socket: UdpSocket,
+    local: SocketAddr,
+    video: &Video,
+    stop: &AtomicBool,
+    restarts: &mpsc::Receiver<Restart>,
+) {
     let interval = Duration::from_secs(1) / video.fps;
     let mut buf = vec![0u8; 2048];
     let mut mid: Option<Mid> = None;
@@ -230,6 +284,13 @@ fn run(mut rtc: Rtc, socket: UdpSocket, local: SocketAddr, video: &Video, stop: 
     loop {
         if stop.load(Ordering::Relaxed) {
             rtc.disconnect();
+        }
+        while let Ok((offer, reply)) = restarts.try_recv() {
+            let answer = SdpOffer::from_sdp_string(&offer)
+                .map_err(invalid)
+                .and_then(|offer| rtc.sdp_api().accept_offer(offer).map_err(invalid))
+                .map(|answer| answer.to_sdp_string());
+            let _ = reply.send(answer);
         }
         let deadline = loop {
             match rtc.poll_output() {

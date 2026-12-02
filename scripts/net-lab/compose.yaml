@@ -36,3 +36,11 @@ services:
     networks:
       edge: { ipv4_address: 172.30.2.4 }
     profiles: [client]
+  client2:
+    image: rork-stream-net-lab-client
+    extra_hosts: ["turn.test:172.30.2.2"]
+    volumes: ["./.state/bin:/lab/bin:ro"]
+    networks:
+      media: { ipv4_address: 172.30.1.5 }
+      edge: { ipv4_address: 172.30.2.5 }
+    profiles: [client]

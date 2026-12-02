@@ -68,6 +68,8 @@ int32_t rork_stream_session_add_channel(const RorkStreamSession *session, const 
 // Stores a string the caller frees with rork_stream_string_free in *offer, or null on failure.
 int32_t rork_stream_session_create_offer(const RorkStreamSession *session, char **offer);
 int32_t rork_stream_session_apply_answer(const RorkStreamSession *session, const char *sdp);
+// Stores an offer that restarts ICE on a running session in *offer, freed like the first offer.
+int32_t rork_stream_session_restart_ice(const RorkStreamSession *session, bool relay_only, char **offer);
 
 int32_t rork_stream_session_start(const RorkStreamSession *session, RorkStreamCallbacks callbacks);
 int32_t rork_stream_session_send(const RorkStreamSession *session, int32_t channel, const uint8_t *data,

@@ -137,7 +137,26 @@ public final class StreamSession: @unchecked Sendable {
         return String(cString: pointer)
     }
 
-    /// Applies the remote side's answer.
+    /// Returns an offer that restarts ICE on the running session, for after the network
+    /// changed or the path failed. Media keeps flowing on the old path until the answer goes to
+    /// ``applyAnswer(_:)``, and the session then gathers its addresses and relays again.
+    ///
+    /// It blocks while the session's thread makes the offer, so call it off the delegate's
+    /// callbacks.
+    ///
+    /// - Parameter relayOnly: Whether the new path uses only TURN servers.
+    /// - Returns: The SDP offer, with no candidates in it.
+    /// - Throws: ``Failure`` when the session is not running.
+    public func restartICE(relayOnly: Bool = false) throws -> String {
+        var pointer: UnsafeMutablePointer<CChar>?
+        try call { rork_stream_session_restart_ice(handle, relayOnly, &pointer) }
+        guard let pointer else { throw Failure(code: RORK_STREAM_ERR_SDP, description: "no offer") }
+        defer { rork_stream_string_free(pointer) }
+        return String(cString: pointer)
+    }
+
+    /// Applies the remote side's answer to the first offer or to the one from
+    /// ``restartICE(relayOnly:)``.
     ///
     /// - Parameter sdp: The SDP answer.
     /// - Throws: ``Failure`` when the answer does not parse or does not fit the offer.

@@ -2,7 +2,10 @@
 //! `rork-stream-dev-server`, and prints what happened.
 //!
 //! Usage: `receive <http://host:port/offer> [--turn URL USER PASSWORD]... [--relay-only]
-//! [--loopback] [--seconds N]`.
+//! [--loopback] [--seconds N] [--reconnect]`.
+//!
+//! With `--reconnect` it restarts ICE through `PATCH` on the same URL when the host's addresses
+//! change or the session reports `Disconnected`, as an app does on a change of network.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -41,6 +44,7 @@ fn main() {
     let mut relay_only = false;
     let mut interfaces = Interfaces::All;
     let mut seconds = 5;
+    let mut reconnect = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--turn" => {
@@ -53,6 +57,7 @@ fn main() {
             }
             "--relay-only" => relay_only = true,
             "--loopback" => interfaces = Interfaces::Loopback,
+            "--reconnect" => reconnect = true,
             "--seconds" => {
                 seconds = args
                     .next()
@@ -64,7 +69,7 @@ fn main() {
     }
     let Some(url) = url else {
         eprintln!(
-            "usage: receive <http://host:port/offer> [--turn URL USER PASSWORD]... [--relay-only] [--loopback] [--seconds N]"
+            "usage: receive <http://host:port/offer> [--turn URL USER PASSWORD]... [--relay-only] [--loopback] [--seconds N] [--reconnect]"
         );
         std::process::exit(2);
     };
@@ -76,25 +81,47 @@ fn main() {
     session.add_video().expect("video section");
     let started = Instant::now();
     let offer = session.create_offer().expect("offer");
-    let answer = post(&url, &offer);
+    let answer = exchange("POST", "201", &url, &offer);
     session.apply_answer(&answer).expect("answer");
     let (sender, seen) = mpsc::channel();
     session.start(Box::new(Report(sender))).expect("start");
 
     let ms = |at: Instant| at.duration_since(started).as_secs_f64() * 1000.0;
     let end = started + Duration::from_secs(seconds);
-    let (mut frames, mut first_frame) = (0u32, None);
-    while let Ok((at, event)) = seen.recv_timeout(end.saturating_duration_since(Instant::now())) {
-        match event {
-            Seen::State(state) => println!("{:8.1} ms  state {state:?}", ms(at)),
-            Seen::Path(path) => println!("{:8.1} ms  path {path:?}", ms(at)),
-            Seen::Frame => {
+    let (mut frames, mut first_frame, mut last_frame) = (0u32, None, None::<Instant>);
+    let mut longest_gap = Duration::ZERO;
+    let mut addresses = host_addresses();
+    let mut restart_due = None;
+    while Instant::now() < end {
+        let wait = Duration::from_millis(100).min(end.saturating_duration_since(Instant::now()));
+        match seen.recv_timeout(wait) {
+            Ok((at, Seen::State(state))) => {
+                println!("{:8.1} ms  state {state:?}", ms(at));
+                if reconnect && state == State::Disconnected {
+                    restart_due.get_or_insert("disconnected");
+                }
+            }
+            Ok((at, Seen::Path(path))) => println!("{:8.1} ms  path {path:?}", ms(at)),
+            Ok((at, Seen::Frame)) => {
                 frames += 1;
                 first_frame.get_or_insert(at);
+                if let Some(last) = last_frame {
+                    longest_gap = longest_gap.max(at - last);
+                }
+                last_frame = Some(at);
             }
+            Err(_) => {}
         }
-        if Instant::now() >= end {
-            break;
+        if reconnect && host_addresses() != addresses {
+            addresses = host_addresses();
+            restart_due.get_or_insert("addresses changed");
+        }
+        if let Some(reason) = restart_due.take() {
+            println!("{:8.1} ms  restart, {reason}", ms(Instant::now()));
+            let offer = session.restart_ice(relay_only).expect("restart offer");
+            session
+                .apply_answer(&exchange("PATCH", "200", &url, &offer))
+                .expect("restart answer");
         }
     }
     session.stop();
@@ -104,13 +131,29 @@ fn main() {
         _ => 0.0,
     };
     match first_frame {
-        Some(first) => println!("first frame {:.1} ms, {frames} frames, {fps:.1} fps", ms(first)),
+        Some(first) => println!(
+            "first frame {:.1} ms, {frames} frames, {fps:.1} fps, longest gap {:.0} ms",
+            ms(first),
+            longest_gap.as_secs_f64() * 1000.0
+        ),
         None => println!("no frames"),
     }
 }
 
-/// Posts the offer and returns the answer's body, for a plain `http://` URL.
-fn post(url: &str, offer: &str) -> String {
+/// The host's addresses other than loopback, which change with the network.
+fn host_addresses() -> Vec<std::net::IpAddr> {
+    let mut addresses = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| !i.is_loopback())
+        .map(|i| i.ip())
+        .collect::<Vec<_>>();
+    addresses.sort();
+    addresses
+}
+
+/// Sends the offer with `method` and returns the answer's body, for a plain `http://` URL.
+fn exchange(method: &str, status: &str, url: &str, offer: &str) -> String {
     let rest = url.strip_prefix("http://").expect("an http:// URL");
     let (authority, path) = rest
         .split_once('/')
@@ -118,7 +161,7 @@ fn post(url: &str, offer: &str) -> String {
     let mut stream = TcpStream::connect(authority).expect("connect to the offer URL");
     write!(
         stream,
-        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{offer}",
+        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{offer}",
         offer.len()
     )
     .expect("send the offer");
@@ -126,7 +169,7 @@ fn post(url: &str, offer: &str) -> String {
     stream.read_to_string(&mut response).expect("read the answer");
     let (head, body) = response.split_once("\r\n\r\n").expect("an HTTP response");
     assert!(
-        head.starts_with("HTTP/1.1 201"),
+        head.starts_with(&format!("HTTP/1.1 {status}")),
         "the server answered {}",
         head.lines().next().unwrap_or("")
     );

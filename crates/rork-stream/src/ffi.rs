@@ -317,6 +317,37 @@ pub unsafe extern "C" fn rork_stream_session_create_offer(
     }
 }
 
+/// Creates an offer that restarts ICE on a running session and stores it in `*offer`, which the
+/// caller frees with `rork_stream_string_free`. Its answer goes to
+/// `rork_stream_session_apply_answer`. On failure `*offer` is null. Not for use from a callback.
+///
+/// # Safety
+/// `session` is a live session and `offer` points to writable storage for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rork_stream_session_restart_ice(
+    session: *const RorkStreamSession,
+    relay_only: bool,
+    offer: *mut *mut c_char,
+) -> i32 {
+    if offer.is_null() {
+        return RORK_STREAM_ERR_ARGUMENT;
+    }
+    unsafe { *offer = ptr::null_mut() };
+    let Some(s) = (unsafe { self::session(session) }) else {
+        return RORK_STREAM_ERR_ARGUMENT;
+    };
+    match s.session.restart_ice(relay_only) {
+        Ok(sdp) => match CString::new(sdp) {
+            Ok(sdp) => {
+                unsafe { *offer = sdp.into_raw() };
+                RORK_STREAM_OK
+            }
+            Err(_) => RORK_STREAM_ERR_SDP,
+        },
+        Err(e) => s.fail(e),
+    }
+}
+
 /// Applies the remote answer.
 ///
 /// # Safety

@@ -338,6 +338,19 @@ impl Relay {
         self.pump(now, out);
     }
 
+    /// Releases the allocation and stops polling the socket, for a relay that an ICE restart
+    /// replaces.
+    pub fn shut(&mut self, registry: &Registry, now: Instant) {
+        self.close(now);
+        match &mut self.socket {
+            Some(Socket::Udp(udp)) => drop(registry.deregister(udp)),
+            Some(Socket::Tcp { stream, .. }) => drop(registry.deregister(stream)),
+            None => {}
+        }
+        self.socket = None;
+        self.fail();
+    }
+
     /// Releases the allocation (RFC 8656 section 7) and sends what is left.
     pub fn close(&mut self, now: Instant) {
         let turn_now = self.turn_now(now);

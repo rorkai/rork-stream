@@ -54,9 +54,9 @@ check() {
     shift
     out=$("$@") || out="$out
 the receiver exited with an error"
-    printf '%s\n' "$out" | grep -E 'path|first frame|no frames|error'
+    printf '%s\n' "$out" | grep -E 'path|restart|first frame|no frames|error'
     path=$(printf '%s\n' "$out" | sed -n 's/.*path //p' | tail -1)
-    fps=$(printf '%s\n' "$out" | sed -n 's/.* \([0-9.]*\) fps$/\1/p')
+    fps=$(printf '%s\n' "$out" | sed -n 's/.* \([0-9.]*\) fps.*/\1/p')
     case "$path" in
         $want) ;;
         *)
