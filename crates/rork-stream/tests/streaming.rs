@@ -41,6 +41,7 @@ fn receives_video_and_echoes_input() {
     let sender = Sender::new(Video::synthetic(120, 30, frame_size, 60), [127, 0, 0, 1].into());
     let session = Session::new(Config {
         interfaces: Interfaces::Loopback,
+        relay_only: false,
     });
     session.add_video().unwrap();
     session.add_audio().unwrap();

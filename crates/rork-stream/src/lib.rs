@@ -7,7 +7,9 @@
 
 pub mod ffi;
 mod net;
+mod relay;
 mod session;
 
 pub use net::Interfaces;
-pub use session::{Config, Error, Handler, IceServer, Session, State, VideoFrame};
+pub use relay::RelayTransport;
+pub use session::{Config, Error, Handler, IceServer, Path, Session, State, VideoFrame};

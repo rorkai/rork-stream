@@ -3,8 +3,9 @@
 A receive-only WebRTC client for iOS, written in Rust on [str0m](https://github.com/algesten/str0m).
 
 It offers a receive-only H.264 video section, an optional audio section and any number of SCTP
-data channels. Then it runs full ICE over UDP as the controlling agent, finishes DTLS-SRTP, and
-hands each complete H.264 access unit to the caller. The caller owns signaling: it carries the
+data channels. Then it runs full ICE as the controlling agent, finishes DTLS-SRTP, and hands each
+complete H.264 access unit to the caller. Media comes straight over UDP, or through a TURN server
+reached over UDP, TCP or TLS when the direct path is blocked. The caller owns signaling: it carries the
 offer to the sender and brings back the answer by whatever means the sender speaks.
 
 ## Layout
@@ -16,6 +17,7 @@ offer to the sender and brings back the answer by whatever means the sender spea
 | `Package.swift`, `swift/` | `RorkStream`, the Swift package: the session, a VideoToolbox decoder and a display view |
 | `scripts/build-xcframework.sh` | Builds the library from source into `build/RorkStreamFFI.xcframework` |
 | `scripts/release.sh` | Publishes a release whose prebuilt xcframework SwiftPM downloads |
+| `scripts/net-lab/` | A Docker lab that streams through coturn on networks that block the direct path |
 | `demo/` | `RorkStreamDemo`, an iOS app that connects to the dev server, shows the video and measures touch round trips |
 
 ## Crypto backend
@@ -30,6 +32,12 @@ with Xcode alone, without the C and assembly toolchain that `aws-lc-rs` and `ope
 `rust-crypto` would build for iOS too. With dimpl 0.9 it also enables certificate generation
 through `rcgen`, which pulls in `aws-lc-rs` (seen with `cargo tree` on 2026-12-01).
 
+TLS to a `turns:` server is the exception. It runs on [rustls](https://github.com/rustls/rustls)
+with the `ring` provider, so the binary does hold ring's cryptographic code, which builds with the
+C compiler Xcode ships. The server's certificate is checked by
+[rustls-platform-verifier](https://github.com/rustls/rustls-platform-verifier), which on Apple
+platforms asks the Security framework, so it trusts what the device trusts.
+
 ## Use from Rust
 
 ```rust
@@ -41,6 +49,22 @@ let answer = your_signaling(offer)?;
 session.apply_answer(&answer)?;
 session.start(Box::new(handler))?;
 ```
+
+To reach a sender through a relay, add TURN servers before the offer. The session allocates a
+relayed candidate on each once it starts and races them against the direct path, and the handler's
+`path` reports which one media took. `Config::relay_only` skips the direct path, as for a retry
+after it failed.
+
+```rust
+session.add_ice_server(IceServer {
+    url: "turns:turn.example.com:443?transport=tcp".into(),
+    username: Some(username),
+    credential: Some(password),
+});
+```
+
+Relayed candidates are not in the offer. The sender learns them from the checks that arrive from
+them, which suits a sender that answers checks rather than sends its own, such as an ICE lite one.
 
 `start` returns before ICE, DTLS and SCTP are up. Send on a channel once the handler's
 `channel_open` has reported it, because a message sent earlier is dropped.
@@ -115,7 +139,13 @@ cargo test
 
 `crates/rork-stream/tests/streaming.rs` connects the client to the dev server over
 127.0.0.1. It checks that 30 KB frames arrive whole and in order and that a data channel
-message comes back.
+message comes back. `crates/rork-stream/tests/relay.rs` runs a TURN server in the test process
+and checks that a relay-only session streams through it and that the direct path wins the race
+when it works.
+
+`scripts/net-lab/turn.sh` runs the receiver through [coturn](https://github.com/coturn/coturn)
+in Docker, with UDP to the sender blocked and with all UDP blocked, and prints the path, the first
+frame and the frame rate of each case.
 
 ## Demo
 
@@ -142,7 +172,9 @@ Run `RorkStreamDemo` on a simulator and tap Connect. The simulator reaches the d
 Mac at 127.0.0.1. The app posts its offer to `/offer` and shows the video. Each touch goes out on
 an unreliable data channel and comes back as an echo, which gives a round trip time. The launch
 arguments `-connect <URL> -touches YES -report-after <seconds>` run the session unattended and
-print its numbers as one `METRICS` line.
+print its numbers as one `METRICS` line. `-turn <URL> -turn-username <name> -turn-credential
+<password>` adds a TURN server and `-relay-only YES` uses only it, such as the lab's coturn after
+`scripts/net-lab/turn.sh --keep`.
 
 ## Measured
 
@@ -165,8 +197,8 @@ so both saw the same load.
 
 | What | Size |
 |---|---|
-| Added to the executable of a Release arm64 app, stripped | 3.05 MB |
-| Added to that app zipped | 1.35 MB |
+| Added to the executable of a Release arm64 app, stripped | 4.47 MB |
+| Added to that app zipped | 2.29 MB |
 
 Nothing in the library holds the rate down. The session hands over every access unit as it
 completes, and the decoder and the view take each frame as it comes. The rate is the clip's and
@@ -187,8 +219,8 @@ at the time.
 
 ## Not yet supported
 
-- **Relayed candidates.** str0m has no TURN client, so the session gathers host candidates only
-  and needs a sender reachable over UDP. `add_ice_server` stores servers for when it does.
+- **Server-reflexive candidates.** A `stun:` server is accepted and not used, because a sender
+  that answers checks learns the client's public address from them anyway.
 - **NAT64.** On an IPv6-only network an IPv4 sender candidate needs its synthesized IPv6 address
   (RFC 6052), which the session does not derive yet.
 - **Trickle ICE** and ICE restarts.

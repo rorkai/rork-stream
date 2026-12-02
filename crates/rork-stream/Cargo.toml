@@ -12,6 +12,10 @@ crate-type = ["lib", "staticlib"]
 [dependencies]
 if-addrs = "0.15"
 mio = { version = "1", features = ["os-poll", "net"] }
+# TLS for `turns:` servers, with the system's certificate checks.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+rustls-platform-verifier = "0.7"
+turn-client-proto = "0.8"
 
 # Apple platforms use the system's crypto (CryptoKit, CommonCrypto, Security), so the library
 # ships no crypto code of its own there. Elsewhere, such as a Linux test runner, pure Rust crypto.
@@ -23,3 +27,4 @@ str0m = { version = "0.26", default-features = false, features = ["rust-crypto"]
 
 [dev-dependencies]
 rork-stream-dev-server = { path = "../rork-stream-dev-server" }
+turn-server-proto = "0.8"

@@ -3,3 +3,4 @@ target/
 *.h264
 .DS_Store
 /.build/
+/scripts/net-lab/.state/

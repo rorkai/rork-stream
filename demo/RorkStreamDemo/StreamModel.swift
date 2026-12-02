@@ -49,14 +49,17 @@ final class StreamModel {
     ///   - url: The server's offer endpoint.
     ///   - loopback: Whether to gather only the loopback address.
     ///   - tapped: When the user asked to connect, which the timings count from.
-    func connect(to url: URL, loopback: Bool, tapped: ContinuousClock.Instant = .now) async {
+    func connect(to url: URL, loopback: Bool, relay: Relay? = nil, tapped: ContinuousClock.Instant = .now) async {
         disconnect()
         let id = attempt
         metrics = Metrics()
         status = .connecting
         started = tapped
-        let session = StreamSession(interfaces: loopback ? .loopback : .all)
+        let session = StreamSession(interfaces: loopback ? .loopback : .all, relayOnly: relay?.only ?? false)
         do {
+            if let relay {
+                try session.addICEServer(url: relay.url, username: relay.username, credential: relay.credential)
+            }
             try session.addVideo()
             try session.addAudio()
             let input = try session.addChannel(label: "input", ordered: false, maxRetransmits: 0)
@@ -122,6 +125,11 @@ final class StreamModel {
         metrics.touchesSent += 1
     }
 
+    fileprivate func changed(_ path: StreamSession.Path, attempt id: Int) {
+        guard id == attempt else { return }
+        metrics.path = path
+    }
+
     fileprivate func changed(_ state: StreamSession.State, attempt id: Int) {
         guard id == attempt else { return }
         status = .state(state)
@@ -166,6 +174,15 @@ final class StreamModel {
     }
 }
 
+/// A TURN server to connect through.
+struct Relay {
+    let url: String
+    let username: String?
+    let credential: String?
+    /// Whether to use only the relay, never the direct path.
+    let only: Bool
+}
+
 /// What the demo measures in one session.
 struct Metrics {
     /// The HTTP request that carries the offer and brings back the answer.
@@ -177,6 +194,8 @@ struct Metrics {
     var touchesSent = 0
     var echoes: [Int] = []
     var firstFrameClock: ContinuousClock.Instant?
+    /// The path media took last.
+    var path: StreamSession.Path?
     var lastFrameClock: ContinuousClock.Instant?
 
     mutating func record(decode: Duration) {
@@ -219,7 +238,8 @@ struct Metrics {
         "frames":\(frames),"fps":\(String(format: "%.1f", framesPerSecond)),\
         "decodeMs":\(String(format: "%.2f", averageDecodeMilliseconds)),"touches":\(touchesSent),\
         "echoes":\(echoes.count),"echoP50Ms":\(echoPercentile(0.5).map(String.init) ?? "null"),\
-        "echoP95Ms":\(echoPercentile(0.95).map(String.init) ?? "null")}
+        "echoP95Ms":\(echoPercentile(0.95).map(String.init) ?? "null"),\
+        "path":\(path.map { "\"\($0)\"" } ?? "null")}
         """
     }
 }
@@ -251,6 +271,10 @@ private final class Receiver: StreamSessionDelegate, @unchecked Sendable {
 
     func session(_: StreamSession, didChange state: StreamSession.State) {
         Task { @MainActor [weak model, attempt] in model?.changed(state, attempt: attempt) }
+    }
+
+    func session(_: StreamSession, didChange path: StreamSession.Path) {
+        Task { @MainActor [weak model, attempt] in model?.changed(path, attempt: attempt) }
     }
 
     func session(_: StreamSession, didReceive accessUnit: AccessUnit) {

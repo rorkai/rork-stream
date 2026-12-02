@@ -9,7 +9,7 @@ use std::ptr;
 use std::slice;
 use std::sync::Mutex;
 
-use crate::{Config, Error, Handler, IceServer, Interfaces, Session, State, VideoFrame};
+use crate::{Config, Error, Handler, IceServer, Interfaces, Path, RelayTransport, Session, State, VideoFrame};
 
 /// The call succeeded.
 pub const RORK_STREAM_OK: i32 = 0;
@@ -31,6 +31,15 @@ pub const RORK_STREAM_INTERFACES_ALL: i32 = 0;
 /// Gather a host candidate on 127.0.0.1 only.
 pub const RORK_STREAM_INTERFACES_LOOPBACK: i32 = 1;
 
+/// Media arrives straight from the peer.
+pub const RORK_STREAM_PATH_DIRECT: i32 = 1;
+/// Media arrives through a TURN server reached over UDP.
+pub const RORK_STREAM_PATH_RELAY_UDP: i32 = 2;
+/// Media arrives through a TURN server reached over TCP.
+pub const RORK_STREAM_PATH_RELAY_TCP: i32 = 3;
+/// Media arrives through a TURN server reached over TLS.
+pub const RORK_STREAM_PATH_RELAY_TLS: i32 = 4;
+
 /// The callbacks a running session makes, all on the session's own thread.
 ///
 /// Pointers passed to a callback are valid only during that call.
@@ -51,6 +60,8 @@ pub struct RorkStreamCallbacks {
     /// A message arrived on the data channel at `channel`.
     pub on_channel_data:
         Option<extern "C" fn(context: *mut c_void, channel: i32, data: *const u8, len: usize, binary: bool)>,
+    /// Media started to arrive over a `RORK_STREAM_PATH_*` path, at first and after each change.
+    pub on_path: Option<extern "C" fn(context: *mut c_void, path: i32)>,
     /// The session will not use `context` again. Called exactly once, last, after the start
     /// call, also when starting fails.
     pub on_release: Option<extern "C" fn(context: *mut c_void)>,
@@ -105,6 +116,18 @@ impl Handler for CallbackHandler {
             f(self.0.context, index as i32, data.as_ptr(), data.len(), binary);
         }
     }
+
+    fn path(&mut self, path: Path) {
+        if let Some(f) = self.0.on_path {
+            let path = match path {
+                Path::Direct => RORK_STREAM_PATH_DIRECT,
+                Path::Relay(RelayTransport::Udp) => RORK_STREAM_PATH_RELAY_UDP,
+                Path::Relay(RelayTransport::Tcp) => RORK_STREAM_PATH_RELAY_TCP,
+                Path::Relay(RelayTransport::Tls) => RORK_STREAM_PATH_RELAY_TLS,
+            };
+            f(self.0.context, path);
+        }
+    }
 }
 
 /// A session and the text of its last error.
@@ -146,16 +169,17 @@ unsafe fn text<'a>(ptr: *const c_char) -> Option<&'a str> {
     unsafe { CStr::from_ptr(ptr) }.to_str().ok()
 }
 
-/// Creates a session. `interfaces` is a `RORK_STREAM_INTERFACES_*` value.
+/// Creates a session. `interfaces` is a `RORK_STREAM_INTERFACES_*` value. With `relay_only` the
+/// session uses only candidates relayed by the TURN servers it is given.
 #[unsafe(no_mangle)]
-pub extern "C" fn rork_stream_session_new(interfaces: i32) -> *mut RorkStreamSession {
+pub extern "C" fn rork_stream_session_new(interfaces: i32, relay_only: bool) -> *mut RorkStreamSession {
     let interfaces = if interfaces == RORK_STREAM_INTERFACES_LOOPBACK {
         Interfaces::Loopback
     } else {
         Interfaces::All
     };
     Box::into_raw(Box::new(RorkStreamSession {
-        session: Session::new(Config { interfaces }),
+        session: Session::new(Config { interfaces, relay_only }),
         last_error: Mutex::new(CString::default()),
     }))
 }

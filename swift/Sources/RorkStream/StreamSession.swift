@@ -30,6 +30,18 @@ public final class StreamSession: @unchecked Sendable {
         case closed = 5
     }
 
+    /// The way media reaches the session.
+    public enum Path: Int32, Sendable {
+        /// Straight from the peer.
+        case direct = 1
+        /// Through a TURN server reached over UDP.
+        case relayUDP = 2
+        /// Through a TURN server reached over TCP.
+        case relayTCP = 3
+        /// Through a TURN server reached over TLS.
+        case relayTLS = 4
+    }
+
     /// A data channel, identified by the order it was added in.
     public struct Channel: Hashable, Sendable {
         /// The channel's index among the session's channels.
@@ -51,10 +63,13 @@ public final class StreamSession: @unchecked Sendable {
 
     /// Creates a session that has not offered anything yet.
     ///
-    /// - Parameter interfaces: The local addresses to gather host candidates on.
-    public init(interfaces: Interfaces = .all) {
+    /// - Parameters:
+    ///   - interfaces: The local addresses to gather host candidates on.
+    ///   - relayOnly: Whether to use only candidates relayed by the TURN servers added with
+    ///     ``addICEServer(url:username:credential:)``, as after the direct path failed.
+    public init(interfaces: Interfaces = .all, relayOnly: Bool = false) {
         let value = interfaces == .loopback ? RORK_STREAM_INTERFACES_LOOPBACK : RORK_STREAM_INTERFACES_ALL
-        handle = rork_stream_session_new(Int32(value))
+        handle = rork_stream_session_new(Int32(value), relayOnly)
     }
 
     deinit {
@@ -63,6 +78,10 @@ public final class StreamSession: @unchecked Sendable {
     }
 
     /// Adds a TURN or STUN server, as from an `RTCIceServer` entry.
+    ///
+    /// Once the session starts, it allocates a relayed candidate on each `turn:` and `turns:`
+    /// server and races it against the direct path. A `turns:` server's certificate is checked
+    /// against the system's trusted roots.
     ///
     /// - Parameters:
     ///   - url: A `turn:`, `turns:` or `stun:` URL.
@@ -157,6 +176,11 @@ public final class StreamSession: @unchecked Sendable {
             guard let session = box.session else { return }
             let bytes = data.map { Data(bytes: $0, count: length) } ?? Data()
             box.delegate.session(session, didReceive: bytes, on: Channel(index: channel), binary: binary)
+        }
+        callbacks.on_path = { context, path in
+            let box = Unmanaged<CallbackBox>.fromOpaque(context!).takeUnretainedValue()
+            guard let session = box.session, let path = Path(rawValue: path) else { return }
+            box.delegate.session(session, didChange: path)
         }
         callbacks.on_release = { context in
             Unmanaged<CallbackBox>.fromOpaque(context!).release()
@@ -274,6 +298,18 @@ public protocol StreamSessionDelegate: AnyObject, Sendable {
     ///   - channel: The channel it came on.
     ///   - binary: Whether it was sent as binary rather than text.
     func session(_ session: StreamSession, didReceive data: Data, on channel: StreamSession.Channel, binary: Bool)
+
+    /// Media started to arrive over a path, at first and after each change of path.
+    ///
+    /// - Parameters:
+    ///   - session: The session.
+    ///   - path: The path media now takes.
+    func session(_ session: StreamSession, didChange path: StreamSession.Path)
+}
+
+public extension StreamSessionDelegate {
+    /// Ignores the path, for a delegate that does not show it.
+    func session(_: StreamSession, didChange _: StreamSession.Path) {}
 }
 
 private final class CallbackBox {

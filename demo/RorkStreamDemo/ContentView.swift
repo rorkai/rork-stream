@@ -51,7 +51,7 @@ struct ContentView: View {
         let firstFrame = metrics.firstFrameAfter.map { String(format: "%.0f ms", milliseconds($0)) } ?? "-"
         let echo = metrics.echoPercentile(0.5).map { "\($0) ms" } ?? "-"
         return """
-        \(status)  \(Int(model.videoSize.width))x\(Int(model.videoSize.height))
+        \(status)  \(Int(model.videoSize.width))x\(Int(model.videoSize.height))  \(metrics.path.map { "\($0)" } ?? "")
         first frame \(firstFrame)  \(String(format: "%.1f", metrics.framesPerSecond)) fps
         decode \(String(format: "%.2f", metrics.averageDecodeMilliseconds)) ms  echo p50 \(echo) (\(metrics.echoes.count)/\(metrics.touchesSent))
         """
@@ -63,7 +63,15 @@ struct ContentView: View {
         // The loopback interface only reaches a server on this machine, or on the Mac that runs
         // the simulator.
         let local = ["127.0.0.1", "localhost"].contains(url.host() ?? "")
-        await model.connect(to: url, loopback: local)
+        let relay = arguments.string(forKey: "turn").map {
+            Relay(
+                url: $0,
+                username: arguments.string(forKey: "turn-username"),
+                credential: arguments.string(forKey: "turn-credential"),
+                only: arguments.bool(forKey: "relay-only"),
+            )
+        }
+        await model.connect(to: url, loopback: local && relay == nil, relay: relay)
         let reportAfter = arguments.double(forKey: "report-after")
         let deadline = ContinuousClock.now + .seconds(reportAfter > 0 ? reportAfter : 10)
         let lastTouch = deadline - .milliseconds(500)
