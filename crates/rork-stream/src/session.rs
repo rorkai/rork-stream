@@ -1115,14 +1115,11 @@ fn ice_ufrag(sdp: &str) -> Option<String> {
     media.first().and_then(|section| ufrag(section)).or(session)
 }
 
-/// The media identifiers of an SDP, sorted.
+/// The media identifiers of an SDP, in the order of its media sections.
 fn mids(sdp: &str) -> Vec<&str> {
-    let mut mids = sdp
-        .lines()
+    sdp.lines()
         .filter_map(|line| line.trim().strip_prefix("a=mid:"))
-        .collect::<Vec<_>>();
-    mids.sort_unstable();
-    mids
+        .collect()
 }
 
 /// A relay for every `turn:` and `turns:` server, each polled under its own token.

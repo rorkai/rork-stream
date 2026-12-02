@@ -154,6 +154,7 @@ final class StreamModel {
         metrics.restarts += 1
         print("RESTART \(reason)")
         Task {
+            var restarted = false
             for pause in [Duration.zero, .milliseconds(500), .seconds(2)] {
                 try? await Task.sleep(for: pause)
                 guard id == attempt else { return }
@@ -161,6 +162,7 @@ final class StreamModel {
                     try await restartOnce(session, at: sessionURL, attempt: id)
                     guard id == attempt else { return }
                     lastRestart = .now
+                    restarted = true
                     break
                 } catch RestartError.sessionGone {
                     print("RESTART failed: the server has no such session")
@@ -172,6 +174,10 @@ final class StreamModel {
             }
             guard id == attempt else { return }
             restarting = false
+            if !restarted, status == .state(.disconnected) {
+                status = .failed("could not restart the connection")
+                return
+            }
             if restartAgain {
                 restartAgain = false
                 restartICE(because: "change during a restart", attempt: id)

@@ -146,7 +146,13 @@ impl Sender {
             video: Arc::new(video),
             ip,
             current: Mutex::new(None),
-            sessions: AtomicU64::new(0),
+            // Numbering from the clock keeps a session URL from an earlier run of the server
+            // from naming a session of this one.
+            sessions: AtomicU64::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() << 20),
+            ),
         })
     }
 

@@ -75,9 +75,12 @@ address, or by a name without an IPv6 one, gets the same treatment.
 When the network changes or the path fails, `restart_ice` returns an offer that restarts ICE
 (RFC 8445 section 9), which the caller sends to the sender, and `apply_answer` takes its answer.
 Media keeps flowing on the old path until then. The session then binds sockets on the addresses
-the host has at that moment, allocates on every TURN server again and checks the new pairs.
-Noticing the change is the caller's, such as through `NWPathMonitor` on Apple platforms, because
-so is signaling. `restart_ice(true)` reconnects through the relays alone. Calling `restart_ice`
+the host has at that moment and starts allocating again on the TURN servers it was started
+with, and the new pairs are checked as the allocations come in. `apply_answer` returns before
+any of that succeeds, so a relay-only session whose TURN servers stay unreachable ends with
+`Failed`, and the caller opens a new one. Noticing the change is the caller's, such as through
+`NWPathMonitor` on Apple platforms, because so is signaling. `restart_ice(true)` reconnects
+through the relays alone. Calling `restart_ice`
 again before the answer returns the same offer, so a late answer still fits.
 
 `start` returns before ICE, DTLS and SCTP are up. Send on a channel once the handler's
