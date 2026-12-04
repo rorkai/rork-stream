@@ -15,7 +15,7 @@ offer to the sender and brings back the answer by whatever means the sender spea
 | `crates/rork-stream` | The client library, as a Rust API and a C ABI (`include/rork_stream.h`) |
 | `crates/rork-stream-dev-server` | A local server for development and tests: an ICE-lite peer that loops an H.264 file and echoes data channel messages |
 | `Package.swift`, `swift/` | `RorkStream`, the Swift package: the session, a VideoToolbox decoder and a display view |
-| `scripts/build-xcframework.sh` | Builds the library from source into `build/RorkStreamFFI.xcframework` |
+| `scripts/build-xcframework.sh` | Builds the library from source into `build/CRorkStream.xcframework` |
 | `scripts/release.sh` | Publishes a release whose prebuilt xcframework SwiftPM downloads |
 | `scripts/net-lab/` | A Docker lab that streams through coturn and NAT64, and across a change of network |
 | `demo/` | `RorkStreamDemo`, an iOS app that connects to the dev server, shows the video and measures touch round trips |
@@ -99,7 +99,7 @@ product:
 .package(url: "https://github.com/rorkai/rork-stream", from: "0.1.0"),
 ```
 
-Each release ships the Rust library prebuilt, as `RorkStreamFFI.xcframework.zip` on its GitHub
+Each release ships the Rust library prebuilt, as `CRorkStream.xcframework.zip` on its GitHub
 release, and SwiftPM downloads it and checks its checksum. Use it like this:
 
 ```swift
@@ -124,7 +124,7 @@ manifest, `PrivacyInfo.xcprivacy`, that declares no tracking and no collected da
 ### Build from source
 
 On a branch, or in a checkout where `scripts/build-xcframework.sh` has run, the package links
-`build/RorkStreamFFI.xcframework` instead of downloading it. No binary is checked in.
+`build/CRorkStream.xcframework` instead of downloading it. No binary is checked in.
 
 ```sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim

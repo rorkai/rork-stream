@@ -1,5 +1,5 @@
 import Foundation
-import RorkStreamFFI
+import CRorkStream
 
 /// A receive-only WebRTC session that offers, applies the answer and receives H.264 video and
 /// data channel messages.
