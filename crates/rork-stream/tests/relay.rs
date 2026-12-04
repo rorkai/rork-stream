@@ -245,3 +245,52 @@ fn a_relay_moves_on_when_its_first_address_refuses() {
     assert_eq!(paths, [Path::Relay(RelayTransport::Udp)]);
     drop(relay);
 }
+
+#[test]
+fn an_ice_restart_moves_a_running_session_onto_the_relay() {
+    let relay = Relay::start();
+    let sender = Sender::new(Video::synthetic(120, 30, 20_000, 60), [127, 0, 0, 1].into());
+    let session = Session::new(Config {
+        interfaces: Interfaces::Loopback,
+        relay_only: false,
+    });
+    session.add_ice_server(IceServer {
+        url: format!("turn:{}", relay.address),
+        username: Some("user".into()),
+        credential: Some("password".into()),
+    });
+    session.add_video().unwrap();
+    let offer = session.create_offer().unwrap();
+    session.apply_answer(&sender.answer(&offer).unwrap()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    session.start(Box::new(Collect(tx))).unwrap();
+
+    // Records paths and counts the frames that come once media is on `path`, until `frames` of
+    // them came or ten seconds passed.
+    let mut paths = Vec::new();
+    let mut take = |path: Path, frames: usize| {
+        let (deadline, mut seen) = (Instant::now() + Duration::from_secs(10), 0);
+        while Instant::now() < deadline && seen < frames {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(Seen::Path(now)) => {
+                    paths.push(now);
+                    seen = 0;
+                }
+                Ok(Seen::Frame) if paths.last() == Some(&path) => seen += 1,
+                Ok(Seen::Frame) => {}
+                Ok(Seen::State(_)) | Err(_) => {}
+            }
+        }
+        seen
+    };
+    assert_eq!(take(Path::Direct, 30), 30);
+    let restart = session.restart_ice(true).unwrap();
+    assert!(
+        !restart.contains("a=candidate"),
+        "a relay-only restart offer names no address"
+    );
+    session.apply_answer(&sender.restart(&restart).unwrap()).unwrap();
+    assert_eq!(take(Path::Relay(RelayTransport::Udp), 30), 30);
+    session.stop();
+    assert_eq!(paths, [Path::Direct, Path::Relay(RelayTransport::Udp)]);
+}

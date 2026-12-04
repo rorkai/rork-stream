@@ -17,7 +17,7 @@ offer to the sender and brings back the answer by whatever means the sender spea
 | `Package.swift`, `swift/` | `RorkStream`, the Swift package: the session, a VideoToolbox decoder and a display view |
 | `scripts/build-xcframework.sh` | Builds the library from source into `build/RorkStreamFFI.xcframework` |
 | `scripts/release.sh` | Publishes a release whose prebuilt xcframework SwiftPM downloads |
-| `scripts/net-lab/` | A Docker lab that streams through coturn and NAT64 on networks that block the direct path |
+| `scripts/net-lab/` | A Docker lab that streams through coturn and NAT64, and across a change of network |
 | `demo/` | `RorkStreamDemo`, an iOS app that connects to the dev server, shows the video and measures touch round trips |
 
 ## Crypto backend
@@ -71,6 +71,17 @@ On an IPv6-only network with NAT64, the session finds the network's prefix by lo
 `ipv4only.arpa` (RFC 7050) and adds an IPv6 address under it for each IPv4 UDP candidate in the
 answer (RFC 6052), so the direct path works through the NAT64. A TURN server named by an IPv4
 address, or by a name without an IPv6 one, gets the same treatment.
+
+When the network changes or the path fails, `restart_ice` returns an offer that restarts ICE
+(RFC 8445 section 9), which the caller sends to the sender, and `apply_answer` takes its answer.
+Media keeps flowing on the old path until then. The session then binds sockets on the addresses
+the host has at that moment and starts allocating again on the TURN servers it was started
+with, and the new pairs are checked as the allocations come in. `apply_answer` returns before
+any of that succeeds, so a relay-only session whose TURN servers stay unreachable ends with
+`Failed`, and the caller opens a new one. Noticing the change is the caller's, such as through
+`NWPathMonitor` on Apple platforms, because so is signaling. `restart_ice(true)` reconnects
+through the relays alone. Calling `restart_ice`
+again before the answer returns the same offer, so a late answer still fits.
 
 `start` returns before ICE, DTLS and SCTP are up. Send on a channel once the handler's
 `channel_open` has reported it, because a message sent earlier is dropped.
@@ -154,7 +165,9 @@ in Docker, with the sender's address unreachable and with all UDP blocked, and p
 the first frame and the frame rate of each case. It fails when a case takes another path than
 expected or streams below 55 fps. `scripts/net-lab/nat64.sh` runs it on an IPv6-only network
 behind [TAYGA](http://www.litech.org/tayga/) and CoreDNS's dns64, directly and through each
-kind of relay.
+kind of relay. `scripts/net-lab/roam.sh` takes the media network away from a streaming client
+and gives it to another, which restart ICE when their addresses change, and fails when either
+ends on the wrong path or goes a second without a frame.
 
 ## Demo
 
@@ -183,7 +196,10 @@ an unreliable data channel and comes back as an echo, which gives a round trip t
 arguments `-connect <URL> -touches YES -report-after <seconds>` run the session unattended and
 print its numbers as one `METRICS` line. `-turn <URL> -turn-username <name> -turn-credential
 <password>` adds a TURN server and `-relay-only YES` uses only it, such as the lab's coturn after
-`scripts/net-lab/turn.sh --keep`.
+`scripts/net-lab/turn.sh --keep`. When the device's network changes or the session reports
+`disconnected`, the app restarts ICE with a `PATCH` of a new offer to the session URL the dev
+server gave in `Location`, trying three times, and the `METRICS` line counts the restarts and
+the longest gap between frames.
 
 ## Measured
 
@@ -232,5 +248,5 @@ at the time.
   that answers checks learns the client's public address from them anyway.
 - **IPv6 relayed addresses.** A relay allocates an IPv4 address, which reaches senders with IPv4
   candidates only.
-- **Trickle ICE** and ICE restarts.
+- **Trickle ICE.**
 - **Audio playback.** Audio packets are received and dropped.

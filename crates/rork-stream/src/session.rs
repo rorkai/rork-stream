@@ -174,13 +174,29 @@ enum Command {
     },
     RequestKeyframe,
     Stop,
-    /// A lookup of the TURN server at this index in the relay list finished.
+    /// A lookup of the TURN server at this index in the relay list finished. `generation`
+    /// counts the ICE restarts before the lookup started, so a late one from an earlier network
+    /// is dropped.
     Resolved {
+        generation: usize,
         relay: usize,
         addresses: Vec<SocketAddr>,
     },
     /// The network has a NAT64 behind each of these prefixes.
-    Nat64(Vec<Prefix>),
+    Nat64 {
+        generation: usize,
+        prefixes: Vec<Prefix>,
+    },
+    /// Make an offer that restarts ICE.
+    Restart {
+        relay_only: bool,
+        reply: mpsc::Sender<Result<String, Error>>,
+    },
+    /// Take the answer to the restart offer.
+    Answer {
+        sdp: String,
+        reply: mpsc::Sender<Result<(), Error>>,
+    },
 }
 
 enum Section {
@@ -197,11 +213,14 @@ struct Setup {
     answered: bool,
     // The answer's IPv4 UDP candidates, which an IPv6-only network reaches only through NAT64.
     remote_v4: Vec<RemoteV4>,
+    remote_ufrags: Vec<String>,
     video: Option<Mid>,
     channels: Vec<ChannelId>,
 }
 
 struct Running {
+    // The session's thread, which must not wait on itself.
+    worker: std::thread::ThreadId,
     channel_count: usize,
     commands: mpsc::Sender<Command>,
     waker: Arc<Waker>,
@@ -245,6 +264,7 @@ impl Session {
                 pending: None,
                 answered: false,
                 remote_v4: Vec::new(),
+                remote_ufrags: Vec::new(),
                 video: None,
                 channels: Vec::new(),
             }))),
@@ -254,7 +274,8 @@ impl Session {
 
     /// Adds a TURN server, which the session allocates a relayed candidate on once it starts. A
     /// `stun:` server is kept but not used, because a server-reflexive candidate adds nothing for
-    /// a peer that answers checks from any address it sees.
+    /// a peer that answers checks from any address it sees. The list is fixed at
+    /// [`start`](Session::start), and ICE restarts use it as it was then.
     pub fn add_ice_server(&self, server: IceServer) {
         self.ice_servers.lock().unwrap().push(server);
     }
@@ -354,8 +375,15 @@ impl Session {
         })
     }
 
-    /// Applies the remote side's answer to the offer.
+    /// Applies the remote side's answer to the offer, or to the offer from
+    /// [`restart_ice`](Session::restart_ice) once the session runs.
     pub fn apply_answer(&self, sdp: &str) -> Result<(), Error> {
+        if matches!(*self.step.lock().unwrap(), Step::Running(_)) {
+            return self.ask(|reply| Command::Answer {
+                sdp: sdp.to_owned(),
+                reply,
+            });
+        }
         self.with_setup(|setup| {
             if setup.pending.is_none() {
                 return Err(Error::State("there is no offer to answer"));
@@ -369,6 +397,7 @@ impl Session {
                 .map_err(|e| Error::Sdp(e.to_string()))?;
             setup.answered = true;
             setup.remote_v4 = ipv4_candidates(sdp);
+            setup.remote_ufrags = ice_ufrag(sdp).into_iter().collect();
             Ok(())
         })
     }
@@ -394,22 +423,37 @@ impl Session {
         let waker = Arc::new(Waker::new(poll.registry(), WAKER)?);
         let (commands, inbox) = mpsc::channel();
         let servers = self.ice_servers();
-        let lookups = (commands.clone(), waker.clone());
+        let interfaces = self.config.interfaces;
+        let wake = (commands.clone(), waker.clone());
         let thread = std::thread::Builder::new()
             .name("stream-session".into())
             .spawn(move || {
-                let mut io = Loop::new(setup, poll, inbox, &servers);
-                io.look_up_relays(lookups.0.clone(), lookups.1.clone());
-                io.look_up_nat64(lookups.0, lookups.1);
+                let mut io = Loop::new(setup, poll, inbox, wake, servers, interfaces);
+                io.look_up_relays();
+                io.look_up_nat64();
                 io.run(handler.as_mut());
             })?;
         *step = Step::Running(Running {
+            worker: thread.thread().id(),
             channel_count,
             commands,
             waker,
         });
         *self.thread.lock().unwrap() = Some(thread);
         Ok(())
+    }
+
+    /// Returns an offer that restarts ICE (RFC 8445 section 9), for after the network changed or
+    /// the path failed. Media keeps flowing on the old path until the answer goes to
+    /// [`apply_answer`](Session::apply_answer). The session then binds sockets on the addresses
+    /// the host has at that moment, unless `relay_only`, allocates on every TURN server again
+    /// and checks the new pairs.
+    ///
+    /// The offer has no candidates, so the peer learns them from the checks that arrive, as an
+    /// ICE lite one does. Calling it again before the answer returns the same offer, so an answer
+    /// that arrives late still fits, and only `relay_only` changes.
+    pub fn restart_ice(&self, relay_only: bool) -> Result<String, Error> {
+        self.ask(|reply| Command::Restart { relay_only, reply })
     }
 
     /// Queues a message on the data channel at `index`. A message that finds the channel closed
@@ -467,6 +511,20 @@ impl Session {
         Ok(())
     }
 
+    /// Sends a command that the session's thread answers, and waits for the answer.
+    fn ask<T>(&self, command: impl FnOnce(mpsc::Sender<Result<T, Error>>) -> Command) -> Result<T, Error> {
+        // `start` holds the step's lock until the worker is recorded, so a handler that calls in
+        // from the first callback waits here and is then recognized.
+        if let Step::Running(running) = &*self.step.lock().unwrap()
+            && running.worker == std::thread::current().id()
+        {
+            return Err(Error::State("call this from outside the handler"));
+        }
+        let (reply, answer) = mpsc::channel();
+        self.command(command(reply))?;
+        answer.recv().map_err(|_| Error::State("the session ended"))?
+    }
+
     fn with_unoffered<T>(&self, f: impl FnOnce(&mut Setup) -> Result<T, Error>) -> Result<T, Error> {
         self.with_setup(|setup| {
             if setup.pending.is_some() || setup.answered {
@@ -496,6 +554,8 @@ struct Loop {
     addresses: Vec<SocketAddr>,
     relays: Vec<Relay>,
     remote_v4: Vec<RemoteV4>,
+    // Every ICE username fragment the peer has used, which an answer to a restart must not reuse.
+    remote_ufrags: Vec<String>,
     // The relayed candidate each relay added, withdrawn from ICE when the relay fails.
     relayed: Vec<Option<Candidate>>,
     deliveries: VecDeque<(usize, Delivery)>,
@@ -504,6 +564,13 @@ struct Loop {
     path: Option<Path>,
     poll: Poll,
     inbox: mpsc::Receiver<Command>,
+    // Where lookup threads send their results, and the waker that tells the poll they did.
+    commands: mpsc::Sender<Command>,
+    waker: Arc<Waker>,
+    servers: Vec<IceServer>,
+    interfaces: Interfaces,
+    generation: usize,
+    restart: Option<PendingRestart>,
     video: Option<Mid>,
     channels: Vec<ChannelId>,
     awaiting_keyframe: bool,
@@ -513,23 +580,31 @@ struct Loop {
 }
 
 impl Loop {
-    fn new(setup: Setup, poll: Poll, inbox: mpsc::Receiver<Command>, servers: &[IceServer]) -> Loop {
+    fn new(
+        setup: Setup,
+        poll: Poll,
+        inbox: mpsc::Receiver<Command>,
+        (commands, waker): (mpsc::Sender<Command>, Arc<Waker>),
+        servers: Vec<IceServer>,
+        interfaces: Interfaces,
+    ) -> Loop {
         let addresses = setup
             .sockets
             .iter()
             .map(|s| s.local_addr().expect("bound socket"))
             .collect();
-        let base = Instant::now();
-        let relays = servers
-            .iter()
-            .filter_map(|server| Some((server, ServerUrl::parse(&server.url)?)))
-            .enumerate()
-            .map(|(i, (server, url))| Relay::new(server, url, Token(RELAY_TOKENS + i), base))
-            .collect::<Vec<_>>();
+        let relays = relays_for(&servers, Instant::now());
         Loop {
+            commands,
+            waker,
+            servers,
+            interfaces,
+            generation: 0,
+            restart: None,
             relayed: vec![None; relays.len()],
             rtc: setup.rtc,
             remote_v4: setup.remote_v4,
+            remote_ufrags: setup.remote_ufrags,
             sockets: setup.sockets,
             addresses,
             relays,
@@ -574,14 +649,41 @@ impl Loop {
                     }
                     Command::RequestKeyframe => self.request_keyframe(Instant::now(), true),
                     Command::Stop => return self.close(handler),
-                    Command::Resolved { relay, addresses } => {
+                    Command::Resolved { generation, .. } | Command::Nat64 { generation, .. }
+                        if generation != self.generation => {}
+                    Command::Resolved { relay, addresses, .. } => {
                         let mut out = Vec::new();
                         if let Some(r) = self.relays.get_mut(relay) {
                             r.connect(&addresses, self.poll.registry(), Instant::now(), &mut out);
                         }
                         self.deliveries.extend(out.into_iter().map(|d| (relay, d)));
                     }
-                    Command::Nat64(prefixes) => {
+                    Command::Restart { relay_only, reply } if relay_only && !self.has_relays() => {
+                        let _ = reply.send(Err(Error::NoAddress));
+                    }
+                    Command::Restart { relay_only, reply } if self.restart.is_some() => {
+                        let restart = self.restart.as_mut().expect("checked above");
+                        restart.relay_only = relay_only;
+                        let _ = reply.send(Ok(restart.offer.clone()));
+                    }
+                    Command::Restart { relay_only, reply } => {
+                        let mut api = self.rtc.sdp_api();
+                        api.ice_restart(false);
+                        let offer = api.apply().map(|(offer, pending)| {
+                            let offer = offer.to_sdp_string();
+                            self.restart = Some(PendingRestart {
+                                pending,
+                                offer: offer.clone(),
+                                relay_only,
+                            });
+                            offer
+                        });
+                        let _ = reply.send(offer.ok_or(Error::State("the session has nothing to offer")));
+                    }
+                    Command::Answer { sdp, reply } => {
+                        let _ = reply.send(self.finish_restart(&sdp));
+                    }
+                    Command::Nat64 { prefixes, .. } => {
                         let candidates = prefixes
                             .iter()
                             .flat_map(|p| self.remote_v4.iter().filter_map(|r| r.through(*p)))
@@ -685,10 +787,11 @@ impl Loop {
 
     /// Starts a lookup of every TURN server's name on a thread of its own, so a slow resolver
     /// never holds up the direct path. Each lookup comes back as `Command::Resolved`.
-    fn look_up_relays(&self, commands: mpsc::Sender<Command>, waker: Arc<Waker>) {
+    fn look_up_relays(&self) {
+        let generation = self.generation;
         for (relay, r) in self.relays.iter().enumerate() {
             let (host, port) = (r.url.host.clone(), r.url.port);
-            let (commands, waker) = (commands.clone(), waker.clone());
+            let (commands, waker) = (self.commands.clone(), self.waker.clone());
             let _ = std::thread::Builder::new()
                 .name("stream-turn-lookup".into())
                 .spawn(move || {
@@ -710,7 +813,12 @@ impl Loop {
                             .collect::<Vec<_>>();
                         addresses.extend(synthesized);
                     }
-                    if commands.send(Command::Resolved { relay, addresses }).is_ok() {
+                    let resolved = Command::Resolved {
+                        generation,
+                        relay,
+                        addresses,
+                    };
+                    if commands.send(resolved).is_ok() {
                         let _ = waker.wake();
                     }
                 });
@@ -720,18 +828,104 @@ impl Loop {
     /// Looks for a NAT64 prefix on a thread of its own when the session has an IPv6 address and
     /// the answer offers IPv4 candidates, which only NAT64 lets it reach from an IPv6-only
     /// network. A prefix found comes back as `Command::Nat64`.
-    fn look_up_nat64(&self, commands: mpsc::Sender<Command>, waker: Arc<Waker>) {
+    fn look_up_nat64(&self) {
         if self.remote_v4.is_empty() || !self.addresses.iter().any(SocketAddr::is_ipv6) {
             return;
         }
+        let (commands, waker, generation) = (self.commands.clone(), self.waker.clone(), self.generation);
         let _ = std::thread::Builder::new()
             .name("stream-nat64-lookup".into())
             .spawn(move || {
                 let prefixes = Prefix::discover();
-                if !prefixes.is_empty() && commands.send(Command::Nat64(prefixes)).is_ok() {
+                if !prefixes.is_empty() && commands.send(Command::Nat64 { generation, prefixes }).is_ok() {
                     let _ = waker.wake();
                 }
             });
+    }
+
+    /// Takes the answer to the restart offer. str0m drops the old candidates as it takes it, so
+    /// the session binds new sockets on the host's addresses as they are now and allocates on
+    /// every TURN server again. Without an address or a TURN server it keeps the old path and
+    /// the offer, so the answer can be applied again once the network is back.
+    fn finish_restart(&mut self, sdp: &str) -> Result<(), Error> {
+        let Some(restart) = &self.restart else {
+            return Err(Error::State("there is no restart offer to answer"));
+        };
+        let relay_only = restart.relay_only;
+        let answer = SdpAnswer::from_sdp_string(sdp).map_err(|e| Error::Sdp(e.to_string()))?;
+        // str0m 0.26 installs the new credentials before it checks the media (2026-12-02), so an
+        // answer for other media would leave the session with neither the old path nor a new one.
+        if mids(sdp) != mids(&restart.offer) {
+            return Err(Error::Sdp("the answer's media do not match the offer".into()));
+        }
+        if !sdp.lines().any(|line| line.trim().starts_with("a=group:BUNDLE ")) {
+            return Err(Error::Sdp("the answer has no BUNDLE group".into()));
+        }
+        // RFC 8445 section 9 has a restart pick a ufrag the peer never used, so one seen before
+        // marks the answer to an earlier offer.
+        let Some(ufrag) = ice_ufrag(sdp).filter(|u| !self.remote_ufrags.contains(u)) else {
+            return Err(Error::Sdp("the answer does not restart ICE".into()));
+        };
+        let addresses = if relay_only {
+            Vec::new()
+        } else {
+            net::local_addresses(self.interfaces).unwrap_or_default()
+        };
+        let fresh = addresses
+            .into_iter()
+            .filter_map(|ip| {
+                let socket = net::bind(ip).ok()?;
+                let address = socket.local_addr().ok()?;
+                Some((socket, address))
+            })
+            .collect::<Vec<_>>();
+        if fresh.is_empty() && !self.has_relays() {
+            return Err(Error::NoAddress);
+        }
+        let restart = self.restart.take().expect("checked above");
+        self.rtc
+            .sdp_api()
+            .accept_answer(restart.pending, answer)
+            .map_err(|e| Error::Sdp(e.to_string()))?;
+        self.remote_ufrags.push(ufrag);
+        self.generation += 1;
+        let now = Instant::now();
+        for socket in &mut self.sockets {
+            let _ = self.poll.registry().deregister(socket);
+        }
+        self.sockets.clear();
+        self.addresses.clear();
+        for (mut socket, address) in fresh {
+            let token = Token(self.sockets.len());
+            if self
+                .poll
+                .registry()
+                .register(&mut socket, token, Interest::READABLE)
+                .is_err()
+            {
+                continue;
+            }
+            if let Ok(candidate) = Candidate::host(address, "udp") {
+                self.rtc.add_local_candidate(candidate);
+            }
+            self.sockets.push(socket);
+            self.addresses.push(address);
+        }
+        for relay in &mut self.relays {
+            relay.shut(self.poll.registry(), now);
+        }
+        self.relays = relays_for(&self.servers, now);
+        self.relayed = vec![None; self.relays.len()];
+        self.deliveries.clear();
+        self.remote_v4 = ipv4_candidates(sdp);
+        self.look_up_relays();
+        self.look_up_nat64();
+        Ok(())
+    }
+
+    /// Whether any of the session's servers is a TURN server.
+    fn has_relays(&self) -> bool {
+        self.servers.iter().any(|s| ServerUrl::parse(&s.url).is_some())
     }
 
     /// Hands one thing a relay delivered to str0m, a new relayed candidate or a peer's packet.
@@ -890,6 +1084,54 @@ impl Loop {
     }
 }
 
+/// A restart offer waiting for its answer, and whether the restart gives up the direct path.
+struct PendingRestart {
+    pending: SdpPendingOffer,
+    offer: String,
+    relay_only: bool,
+}
+
+/// The ICE username fragment of an SDP's bundled transport, from the media section the
+/// `BUNDLE` group names first, or the first one without a group, or else the session's (RFC
+/// 8839 section 5.4, RFC 9143 section 7.2).
+fn ice_ufrag(sdp: &str) -> Option<String> {
+    let lines = sdp.lines().map(str::trim).collect::<Vec<_>>();
+    let tag = lines
+        .iter()
+        .find_map(|line| line.strip_prefix("a=group:BUNDLE "))
+        .and_then(|mids| mids.split_whitespace().next());
+    let mut sections = lines.split(|line| line.starts_with("m="));
+    let ufrag = |section: &[&str]| {
+        section
+            .iter()
+            .find_map(|line| line.strip_prefix("a=ice-ufrag:"))
+            .map(str::to_owned)
+    };
+    let session = sections.next().and_then(ufrag);
+    let mut media = sections.collect::<Vec<_>>();
+    if let Some(tag) = tag {
+        media.retain(|section| section.iter().any(|line| line.strip_prefix("a=mid:") == Some(tag)));
+    }
+    media.first().and_then(|section| ufrag(section)).or(session)
+}
+
+/// The media identifiers of an SDP, in the order of its media sections.
+fn mids(sdp: &str) -> Vec<&str> {
+    sdp.lines()
+        .filter_map(|line| line.trim().strip_prefix("a=mid:"))
+        .collect()
+}
+
+/// A relay for every `turn:` and `turns:` server, each polled under its own token.
+fn relays_for(servers: &[IceServer], base: Instant) -> Vec<Relay> {
+    servers
+        .iter()
+        .filter_map(|server| Some((server, ServerUrl::parse(&server.url)?)))
+        .enumerate()
+        .map(|(i, (server, url))| Relay::new(server, url, Token(RELAY_TOKENS + i), base))
+        .collect()
+}
+
 /// A candidate from the answer with an IPv4 address, kept as its SDP fields so a synthesized
 /// copy keeps its priority and type.
 struct RemoteV4 {
@@ -968,7 +1210,21 @@ fn starts_picture(access_unit: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::starts_picture;
+    use super::{ice_ufrag, starts_picture};
+
+    #[test]
+    fn the_bundled_transport_takes_its_own_ufrag_over_the_session_one() {
+        let session_only = "v=0\r\na=ice-ufrag:old\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:0\r\n";
+        assert_eq!(ice_ufrag(session_only).as_deref(), Some("old"));
+        let overridden = "v=0\r\na=ice-ufrag:old\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=ice-ufrag:new\r\n\
+                          m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:other\r\n";
+        assert_eq!(ice_ufrag(overridden).as_deref(), Some("new"));
+        // The first section is rejected, so the group's tag is the second.
+        let tagged = "v=0\r\na=group:BUNDLE 1\r\nm=video 0 UDP/TLS/RTP/SAVPF 96\r\na=mid:0\r\n\
+                      m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\na=ice-ufrag:tagged\r\n";
+        assert_eq!(ice_ufrag(tagged).as_deref(), Some("tagged"));
+        assert_eq!(ice_ufrag("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n"), None);
+    }
 
     #[test]
     fn a_key_frame_resumes_video_only_from_its_first_slice() {

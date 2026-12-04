@@ -60,9 +60,7 @@ public final class StreamSession: @unchecked Sendable {
     }
 
     private let handle: OpaquePointer
-    // The library keeps one last error per session, so a call and the read of its error must not
-    // interleave with another thread's call.
-    private let callLock = NSLock()
+    private let relayOnly: Bool
 
     /// Creates a session that has not offered anything yet.
     ///
@@ -73,6 +71,7 @@ public final class StreamSession: @unchecked Sendable {
     public init(interfaces: Interfaces = .all, relayOnly: Bool = false) {
         let value = interfaces == .loopback ? RORK_STREAM_INTERFACES_LOOPBACK : RORK_STREAM_INTERFACES_ALL
         handle = rork_stream_session_new(Int32(value), relayOnly)
+        self.relayOnly = relayOnly
     }
 
     deinit {
@@ -137,7 +136,29 @@ public final class StreamSession: @unchecked Sendable {
         return String(cString: pointer)
     }
 
-    /// Applies the remote side's answer.
+    /// Returns an offer that restarts ICE on the running session, for after the network
+    /// changed or the path failed. Media keeps flowing on the old path until the answer goes to
+    /// ``applyAnswer(_:)``, and the session then gathers its addresses and relays again.
+    ///
+    /// It blocks while the session's thread makes the offer, so call it off the delegate's
+    /// callbacks. Calling it again before the answer returns the same offer, so a late answer
+    /// still fits.
+    ///
+    /// - Parameter relayOnly: Whether the new path uses only TURN servers. Without it the session
+    ///   keeps the choice it was created with.
+    /// - Returns: The SDP offer, with no candidates in it.
+    /// - Throws: ``Failure`` when the session is not running.
+    public func restartICE(relayOnly: Bool? = nil) throws -> String {
+        var pointer: UnsafeMutablePointer<CChar>?
+        let relayOnly = relayOnly ?? self.relayOnly
+        try call { rork_stream_session_restart_ice(handle, relayOnly, &pointer) }
+        guard let pointer else { throw Failure(code: RORK_STREAM_ERR_SDP, description: "no offer") }
+        defer { rork_stream_string_free(pointer) }
+        return String(cString: pointer)
+    }
+
+    /// Applies the remote side's answer to the first offer or to the one from
+    /// ``restartICE(relayOnly:)``.
     ///
     /// - Parameter sdp: The SDP answer.
     /// - Throws: ``Failure`` when the answer does not parse or does not fit the offer.
@@ -229,14 +250,13 @@ public final class StreamSession: @unchecked Sendable {
 
     @discardableResult
     private func call(_ body: () -> Int32) throws -> Int32 {
-        try callLock.withLock {
-            let result = body()
-            guard result >= 0 else {
-                let message = rork_stream_session_last_error(handle).map { String(cString: $0) } ?? ""
-                throw Failure(code: result, description: message)
-            }
-            return result
+        // The library keeps the last error per thread, so the read below sees this call's.
+        let result = body()
+        guard result >= 0 else {
+            let message = rork_stream_session_last_error(handle).map { String(cString: $0) } ?? ""
+            throw Failure(code: result, description: message)
         }
+        return result
     }
 }
 

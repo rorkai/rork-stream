@@ -1,13 +1,15 @@
 //! The C ABI, declared in `include/rork_stream.h`.
 //!
 //! Every function takes the session pointer that `rork_stream_session_new` returned. Functions
-//! that can fail return `RORK_STREAM_OK` (0) or a negative code, and the session keeps the last
-//! error's text for `rork_stream_session_last_error`.
+//! that can fail return `RORK_STREAM_OK` (0) or a negative code, and the calling thread keeps the
+//! last error's text for `rork_stream_session_last_error`, as it keeps `errno`. A lock around a
+//! call and its error would be held across calls that wait on the session's thread, while that
+//! thread's callbacks make calls of their own.
 
+use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
 use std::slice;
-use std::sync::Mutex;
 
 use crate::{Config, Error, Handler, IceServer, Interfaces, Path, RelayTransport, Session, State, VideoFrame};
 
@@ -130,10 +132,13 @@ impl Handler for CallbackHandler {
     }
 }
 
-/// A session and the text of its last error.
+thread_local! {
+    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+}
+
+/// A session behind the C ABI.
 pub struct RorkStreamSession {
     session: Session,
-    last_error: Mutex<CString>,
 }
 
 impl RorkStreamSession {
@@ -153,7 +158,7 @@ impl RorkStreamSession {
             Error::NoChannel => RORK_STREAM_ERR_NO_CHANNEL,
         };
         let text = CString::new(error.to_string().replace('\0', " ")).unwrap_or_default();
-        *self.last_error.lock().unwrap() = text;
+        LAST_ERROR.with(|last| *last.borrow_mut() = text);
         code
     }
 }
@@ -180,7 +185,6 @@ pub extern "C" fn rork_stream_session_new(interfaces: i32, relay_only: bool) -> 
     };
     Box::into_raw(Box::new(RorkStreamSession {
         session: Session::new(Config { interfaces, relay_only }),
-        last_error: Mutex::new(CString::default()),
     }))
 }
 
@@ -196,14 +200,15 @@ pub unsafe extern "C" fn rork_stream_session_free(session: *mut RorkStreamSessio
     }
 }
 
-/// The text of the session's last error, valid until the next call on the session.
+/// The text of the last error that a call on this thread returned, valid until the next failing
+/// call on the thread.
 ///
 /// # Safety
 /// `session` is a live session.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rork_stream_session_last_error(session: *const RorkStreamSession) -> *const c_char {
     match unsafe { self::session(session) } {
-        Some(s) => s.last_error.lock().unwrap().as_ptr(),
+        Some(_) => LAST_ERROR.with(|last| last.borrow().as_ptr()),
         None => ptr::null(),
     }
 }
@@ -306,6 +311,37 @@ pub unsafe extern "C" fn rork_stream_session_create_offer(
         return RORK_STREAM_ERR_ARGUMENT;
     };
     match s.session.create_offer() {
+        Ok(sdp) => match CString::new(sdp) {
+            Ok(sdp) => {
+                unsafe { *offer = sdp.into_raw() };
+                RORK_STREAM_OK
+            }
+            Err(_) => RORK_STREAM_ERR_SDP,
+        },
+        Err(e) => s.fail(e),
+    }
+}
+
+/// Creates an offer that restarts ICE on a running session and stores it in `*offer`, which the
+/// caller frees with `rork_stream_string_free`. Its answer goes to
+/// `rork_stream_session_apply_answer`. On failure `*offer` is null. Not for use from a callback.
+///
+/// # Safety
+/// `session` is a live session and `offer` points to writable storage for one pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rork_stream_session_restart_ice(
+    session: *const RorkStreamSession,
+    relay_only: bool,
+    offer: *mut *mut c_char,
+) -> i32 {
+    if offer.is_null() {
+        return RORK_STREAM_ERR_ARGUMENT;
+    }
+    unsafe { *offer = ptr::null_mut() };
+    let Some(s) = (unsafe { self::session(session) }) else {
+        return RORK_STREAM_ERR_ARGUMENT;
+    };
+    match s.session.restart_ice(relay_only) {
         Ok(sdp) => match CString::new(sdp) {
             Ok(sdp) => {
                 unsafe { *offer = sdp.into_raw() };
