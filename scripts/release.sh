@@ -2,7 +2,7 @@
 # Publishes a release that SwiftPM can resolve by URL:
 #   scripts/release.sh [--prerelease] [--dry-run] <version>
 #
-# It builds build/RorkStreamFFI.xcframework, signs it when SIGNING_IDENTITY names a code signing
+# It builds build/CRorkStream.xcframework, signs it when SIGNING_IDENTITY names a code signing
 # identity in the keychain, zips it, and writes the zip's checksum and the version into
 # Package.swift in a commit of its own. It tags that commit with the version, pushes only the
 # tag, and uploads the zip as the release's asset. The branch it ran on stays as it was.
@@ -35,8 +35,8 @@ if [ -z "$dry_run" ] && [ -n "$(git status --porcelain)" ]; then
 fi
 
 scripts/build-xcframework.sh
-framework=build/RorkStreamFFI.xcframework
-zip=build/RorkStreamFFI.xcframework.zip
+framework=build/CRorkStream.xcframework
+zip=build/CRorkStream.xcframework.zip
 if [ -n "${SIGNING_IDENTITY:-}" ]; then
     codesign --timestamp --sign "$SIGNING_IDENTITY" "$framework"
     codesign --verify --verbose "$framework"
@@ -44,7 +44,7 @@ else
     echo "SIGNING_IDENTITY is not set, so the xcframework is not signed"
 fi
 rm -f "$zip"
-ditto -c -k --keepParent "$framework" "$zip"
+ditto -c -k --norsrc --noextattr --noacl --keepParent "$framework" "$zip"
 checksum=$(xcrun swift package compute-checksum "$zip")
 echo "version $version, checksum $checksum"
 if [ -n "$dry_run" ]; then
