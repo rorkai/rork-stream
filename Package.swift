@@ -5,7 +5,7 @@ import PackageDescription
 
 /// The release this manifest belongs to and the checksum of its prebuilt CRorkStream.xcframework.
 /// Both are empty on branches. scripts/release.sh fills them in the commit it tags.
-let release = (version: "", checksum: "")
+let release = (version: "0.2.1", checksum: "24a1bd7b69a6f4ca557c4cce4a9d791b3710b03c91b83ebdfeefe97fe0e2a415")
 
 /// The xcframework that scripts/build-xcframework.sh writes in a checkout.
 let localFFI = "build/CRorkStream.xcframework"
