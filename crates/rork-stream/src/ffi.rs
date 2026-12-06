@@ -280,16 +280,51 @@ pub unsafe extern "C" fn rork_stream_session_add_channel(
     let Some(label) = (unsafe { text(label) }) else {
         return RORK_STREAM_ERR_ARGUMENT;
     };
-    let retransmits = match max_retransmits {
-        ..0 => None,
-        n => match u16::try_from(n) {
-            Ok(n) => Some(n),
-            Err(_) => return RORK_STREAM_ERR_ARGUMENT,
-        },
+    let Some(retransmits) = retransmits(max_retransmits) else {
+        return RORK_STREAM_ERR_ARGUMENT;
     };
     match s.session.add_channel(label, ordered, retransmits) {
         Ok(index) => index as i32,
         Err(e) => s.fail(e),
+    }
+}
+
+/// Adds a data channel on the SCTP stream `id`, which the peer sets up on its own as well, and
+/// returns its index or a negative error. `max_retransmits` works as in
+/// `rork_stream_session_add_channel`, and an `id` outside 0 to 65534 is refused.
+///
+/// # Safety
+/// `session` is a live session and `label` is NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rork_stream_session_add_negotiated_channel(
+    session: *const RorkStreamSession,
+    label: *const c_char,
+    id: i32,
+    ordered: bool,
+    max_retransmits: i32,
+) -> i32 {
+    let Some(s) = (unsafe { self::session(session) }) else {
+        return RORK_STREAM_ERR_ARGUMENT;
+    };
+    let Some(label) = (unsafe { text(label) }) else {
+        return RORK_STREAM_ERR_ARGUMENT;
+    };
+    let id = u16::try_from(id).ok().filter(|id| *id != u16::MAX);
+    let (Some(id), Some(retransmits)) = (id, retransmits(max_retransmits)) else {
+        return RORK_STREAM_ERR_ARGUMENT;
+    };
+    match s.session.add_negotiated_channel(label, id, ordered, retransmits) {
+        Ok(index) => index as i32,
+        Err(e) => s.fail(e),
+    }
+}
+
+/// The retransmission limit a C caller asked for, with a negative number for none. `None` for a
+/// number above 65535.
+fn retransmits(max_retransmits: i32) -> Option<Option<u16>> {
+    match max_retransmits {
+        ..0 => Some(None),
+        n => u16::try_from(n).ok().map(Some),
     }
 }
 

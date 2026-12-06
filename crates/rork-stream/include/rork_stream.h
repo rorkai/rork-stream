@@ -65,6 +65,9 @@ int32_t rork_stream_session_add_video(const RorkStreamSession *session);
 int32_t rork_stream_session_add_audio(const RorkStreamSession *session);
 int32_t rork_stream_session_add_channel(const RorkStreamSession *session, const char *label, bool ordered,
                                         int32_t max_retransmits);
+// A channel on SCTP stream id (0 to 65534) that the peer sets up on its own too, never announced.
+int32_t rork_stream_session_add_negotiated_channel(const RorkStreamSession *session, const char *label, int32_t id,
+                                                   bool ordered, int32_t max_retransmits);
 
 // Stores a string the caller frees with rork_stream_string_free in *offer, or null on failure.
 int32_t rork_stream_session_create_offer(const RorkStreamSession *session, char **offer);

@@ -307,7 +307,40 @@ impl Session {
     /// Adds a data channel and returns its index. With `max_retransmits` the channel gives up on
     /// a message after that many retransmissions (RFC 8831 section 6.1).
     pub fn add_channel(&self, label: &str, ordered: bool, max_retransmits: Option<u16>) -> Result<usize, Error> {
+        self.push_channel(label, ordered, max_retransmits, None)
+    }
+
+    /// Adds a data channel on the SCTP stream `id` and returns its index, for a peer that sets up
+    /// the same channel on its own instead of waiting for it to be announced, as `negotiated:
+    /// true` does in a browser (W3C WebRTC section 6.1). Both sides agree on the id, the order
+    /// and the retransmissions beforehand, and the label is never sent. Stream 65535 is reserved.
+    pub fn add_negotiated_channel(
+        &self,
+        label: &str,
+        id: u16,
+        ordered: bool,
+        max_retransmits: Option<u16>,
+    ) -> Result<usize, Error> {
+        self.push_channel(label, ordered, max_retransmits, Some(id))
+    }
+
+    fn push_channel(
+        &self,
+        label: &str,
+        ordered: bool,
+        max_retransmits: Option<u16>,
+        negotiated: Option<u16>,
+    ) -> Result<usize, Error> {
         self.with_unoffered(|setup| {
+            if let Some(id) = negotiated {
+                if id == u16::MAX {
+                    return Err(Error::State("SCTP stream 65535 is reserved"));
+                }
+                let taken = |s: &Section| matches!(s, Section::Channel(c) if c.negotiated == Some(id));
+                if setup.sections.iter().any(taken) {
+                    return Err(Error::State("the session already has a channel on that SCTP stream"));
+                }
+            }
             let reliability = match max_retransmits {
                 Some(retransmits) => Reliability::MaxRetransmits { retransmits },
                 None => Reliability::Reliable,
@@ -316,6 +349,7 @@ impl Session {
                 label: label.to_owned(),
                 ordered,
                 reliability,
+                negotiated,
                 ..ChannelConfig::default()
             }));
             Ok(setup
@@ -1210,7 +1244,26 @@ fn starts_picture(access_unit: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ice_ufrag, starts_picture};
+    use super::{Config, Session, ice_ufrag, starts_picture};
+    use crate::Interfaces;
+
+    #[test]
+    fn a_negotiated_stream_takes_one_channel() {
+        let session = Session::new(Config {
+            interfaces: Interfaces::Loopback,
+            relay_only: false,
+        });
+        assert_eq!(session.add_channel("events", true, None).unwrap(), 0);
+        assert_eq!(session.add_negotiated_channel("input", 1, true, None).unwrap(), 1);
+        assert!(session.add_negotiated_channel("again", 1, false, Some(0)).is_err());
+        assert!(
+            session
+                .add_negotiated_channel("reserved", u16::MAX, true, None)
+                .is_err()
+        );
+        assert_eq!(session.add_negotiated_channel("trace", 2, true, None).unwrap(), 2);
+        assert!(session.create_offer().unwrap().contains("m=application"));
+    }
 
     #[test]
     fn the_bundled_transport_takes_its_own_ufrag_over_the_session_one() {

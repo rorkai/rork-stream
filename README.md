@@ -50,6 +50,11 @@ session.apply_answer(&answer)?;
 session.start(Box::new(handler))?;
 ```
 
+A channel from `add_channel` announces itself to the sender once SCTP is up (RFC 8832). For a
+sender that expects a channel on a fixed SCTP stream instead, as a browser's `negotiated: true`
+channel, `add_negotiated_channel` takes the stream id the two sides agreed on, and nothing is
+announced.
+
 To reach a sender through a relay, add TURN servers before the offer. The session allocates a
 relayed candidate on each once it starts and races them against the direct path, and the handler's
 `path` reports which one media took. `Config::relay_only` skips the direct path, as for a retry

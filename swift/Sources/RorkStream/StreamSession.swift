@@ -110,16 +110,32 @@ public final class StreamSession: @unchecked Sendable {
 
     /// Adds a data channel.
     ///
+    /// With `negotiatedID` the channel is not announced. It runs on that SCTP stream, and the
+    /// peer sets up the same channel on its own, as `negotiated: true` does in a browser.
+    ///
     /// - Parameters:
-    ///   - label: The channel's label, as the remote side knows it.
+    ///   - label: The channel's label, as the remote side knows it. A negotiated channel never
+    ///     sends it.
     ///   - ordered: Whether messages arrive in the order they were sent.
     ///   - maxRetransmits: How often a message is resent before it is dropped, or nil for a
     ///     reliable channel.
+    ///   - negotiatedID: The SCTP stream both sides agreed on, from 0 to 65534, or nil to
+    ///     announce the channel.
     /// - Returns: The channel, to send on and to match in delegate calls.
-    /// - Throws: ``Failure`` after the offer.
-    public func addChannel(label: String, ordered: Bool = true, maxRetransmits: UInt16? = nil) throws -> Channel {
+    /// - Throws: ``Failure`` after the offer, or when another channel has the same stream.
+    public func addChannel(
+        label: String,
+        ordered: Bool = true,
+        maxRetransmits: UInt16? = nil,
+        negotiatedID: UInt16? = nil,
+    ) throws -> Channel {
+        let retransmits = maxRetransmits.map(Int32.init) ?? -1
         let index = try call {
-            rork_stream_session_add_channel(handle, label, ordered, maxRetransmits.map(Int32.init) ?? -1)
+            if let negotiatedID {
+                rork_stream_session_add_negotiated_channel(handle, label, Int32(negotiatedID), ordered, retransmits)
+            } else {
+                rork_stream_session_add_channel(handle, label, ordered, retransmits)
+            }
         }
         return Channel(index: index)
     }
