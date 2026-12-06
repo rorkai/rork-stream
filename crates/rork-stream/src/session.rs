@@ -16,7 +16,7 @@ use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::config::DtlsVersion;
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
-use str0m::rtp::VideoOrientation;
+use str0m::rtp::{Ssrc, VideoOrientation};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 use crate::nat64::Prefix;
@@ -113,8 +113,8 @@ pub struct VideoFrame<'a> {
     pub keyframe: bool,
     /// How far to turn the picture clockwise to show it upright, as 0, 90, 180 or 270 degrees.
     /// It comes from the sender's video orientation header extension (3GPP TS 26.114 section
-    /// 7.4.5). A sender need not repeat it on every frame, so this is the last value it gave,
-    /// and 0 until it gives one.
+    /// 7.4.5). A sender need not repeat it on every frame, so this is the last value the RTP
+    /// stream gave, and 0 until it gives one.
     pub rotation: u16,
 }
 
@@ -666,7 +666,7 @@ struct Loop {
     channels: Vec<ChannelId>,
     awaiting_keyframe: bool,
     last_keyframe_request: Option<Instant>,
-    rotation: u16,
+    rotation: Rotation,
     state: Option<State>,
     dtls_connected: bool,
     // The NAT64 prefixes found on this network, and whether a lookup for them has started.
@@ -716,7 +716,7 @@ impl Loop {
             channels: setup.channels,
             awaiting_keyframe: true,
             last_keyframe_request: None,
-            rotation: 0,
+            rotation: Rotation::default(),
             state: None,
             dtls_connected: false,
             nat64: Vec::new(),
@@ -1178,9 +1178,12 @@ impl Loop {
             }
             Event::MediaData(data) if Some(data.mid) == self.video => {
                 self.arrived_over(handler);
-                if let Some(orientation) = data.ext_vals.video_orientation {
-                    self.rotation = clockwise_degrees(orientation);
-                }
+                let source = self
+                    .rtc
+                    .direct_api()
+                    .stream_rx_by_mid(data.mid, data.rid)
+                    .map(|stream| stream.ssrc());
+                let rotation = self.rotation.follow(source, data.ext_vals.video_orientation);
                 let keyframe = data.is_keyframe();
                 if !data.contiguous {
                     self.awaiting_keyframe = true;
@@ -1196,7 +1199,7 @@ impl Loop {
                     data: &data.data,
                     rtp_time: data.time.numer(),
                     keyframe,
-                    rotation: self.rotation,
+                    rotation,
                 });
             }
             Event::ChannelOpen(id, _) => {
@@ -1371,6 +1374,28 @@ fn routable(address: SocketAddr) -> bool {
 /// expects them.
 fn relayed_address(relay: &Relay) -> SocketAddr {
     relay.relayed.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)))
+}
+
+/// The turn the sender last gave for the RTP stream it sends now. A sender gives it only on key
+/// frames and where it changes, so it holds for the frames in between. A new stream starts
+/// upright until it gives its own, while an ICE restart keeps the stream and so the turn.
+#[derive(Default)]
+struct Rotation {
+    source: Option<Ssrc>,
+    degrees: u16,
+}
+
+impl Rotation {
+    /// The clockwise turn in degrees for a frame from `source` that gives `orientation` or none.
+    fn follow(&mut self, source: Option<Ssrc>, orientation: Option<VideoOrientation>) -> u16 {
+        if source != self.source {
+            *self = Rotation { source, degrees: 0 };
+        }
+        if let Some(orientation) = orientation {
+            self.degrees = clockwise_degrees(orientation);
+        }
+        self.degrees
+    }
 }
 
 /// The clockwise turn that shows a picture upright. The two rotation bits of the video

@@ -207,7 +207,7 @@ public final class StreamSession: @unchecked Sendable {
                 annexB: Data(bytes: data, count: length),
                 rtpTime: rtpTime,
                 isKeyframe: keyframe,
-                rotation: Int(rotation),
+                rotation: VideoRotation(rawValue: Int(rotation)) ?? .upright,
             )
             box.delegate.session(session, didReceive: unit)
         }
@@ -299,10 +299,10 @@ public struct AccessUnit: Sendable {
     public let rtpTime: UInt64
     /// Whether the access unit holds an IDR picture.
     public let isKeyframe: Bool
-    /// How far to turn the picture clockwise to show it upright, as 0, 90, 180 or 270 degrees.
-    /// The sender sets it with the video orientation header extension and need not repeat it, so
-    /// it is the last value the sender gave, and 0 until it gives one.
-    public let rotation: Int
+    /// How far to turn the picture clockwise to show it upright. The sender sets it with the
+    /// video orientation header extension and need not repeat it, so it is the last value the
+    /// sender gave for the RTP stream, and ``VideoRotation/upright`` until it gives one.
+    public let rotation: VideoRotation
 
     /// Creates an access unit, as for feeding ``H264Decoder`` from another source.
     ///
@@ -310,13 +310,25 @@ public struct AccessUnit: Sendable {
     ///   - annexB: The NAL units, each after a start code.
     ///   - rtpTime: The timestamp on the 90 kHz clock.
     ///   - isKeyframe: Whether it holds an IDR picture.
-    ///   - rotation: The clockwise turn in degrees that shows the picture upright.
-    public init(annexB: Data, rtpTime: UInt64, isKeyframe: Bool, rotation: Int = 0) {
+    ///   - rotation: The clockwise turn that shows the picture upright.
+    public init(annexB: Data, rtpTime: UInt64, isKeyframe: Bool, rotation: VideoRotation = .upright) {
         self.annexB = annexB
         self.rtpTime = rtpTime
         self.isKeyframe = isKeyframe
         self.rotation = rotation
     }
+}
+
+/// How far to turn a picture clockwise to show it upright, with the degrees as the raw value.
+public enum VideoRotation: Int, Sendable {
+    /// The picture is upright as sent.
+    case upright = 0
+    /// A quarter turn clockwise.
+    case clockwise90 = 90
+    /// A half turn.
+    case clockwise180 = 180
+    /// Three quarter turns clockwise, which is a quarter turn counterclockwise.
+    case clockwise270 = 270
 }
 
 /// Receives what a running ``StreamSession`` produces, on the session's thread.

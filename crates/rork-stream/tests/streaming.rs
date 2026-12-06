@@ -294,12 +294,29 @@ fn a_handler_stops_the_session_while_another_thread_waits_in_stop() {
     assert_eq!(states.last(), Some(&State::Closed));
 }
 
-/// Turns the picture while streaming. The sender gives the rotation only on key frames and on the
-/// frame where it changes, so the 40 frames in a row that must follow each change are mostly
-/// frames without it.
-#[test]
-fn frames_carry_the_rotation_the_sender_last_gave() {
-    let sender = Sender::new(Video::synthetic(120, 30, 1_000, 60), [127, 0, 0, 1].into());
+/// The clockwise turn of each of 60 frames, with a key frame every 30. The turns fall on frames
+/// that are not key frames, and the sender gives the rotation only on key frames and turns, so
+/// the frames in between read what the session remembers.
+fn turn_at(index: usize) -> u16 {
+    match index {
+        5..15 => 90,
+        15..35 => 180,
+        35..45 => 270,
+        _ => 0,
+    }
+}
+
+/// Frames of about 2.5 KB, so each spans three RTP packets and only the last one carries the
+/// rotation.
+fn turned_video(rotation: impl Fn(usize) -> Option<u16>) -> Video {
+    let mut video = Video::synthetic(60, 30, 2_500, 30);
+    for (index, frame) in video.frames.iter_mut().enumerate() {
+        frame.rotation = rotation(index);
+    }
+    video
+}
+
+fn start_session(sender: &Sender) -> (Session, mpsc::Receiver<Seen>) {
     let session = Session::new(Config {
         interfaces: Interfaces::Loopback,
         relay_only: false,
@@ -309,27 +326,55 @@ fn frames_carry_the_rotation_the_sender_last_gave() {
     session.apply_answer(&sender.answer(&offer).unwrap()).unwrap();
     let (tx, rx) = mpsc::channel();
     session.start(Box::new(Collect(tx))).unwrap();
+    (session, rx)
+}
 
+/// Receives frames until each of `wanted` came, checking every frame's rotation against
+/// `expected`, and returns the ones that never came.
+fn check_rotations(rx: &mpsc::Receiver<Seen>, mut wanted: Vec<usize>, expected: impl Fn(usize) -> u16) -> Vec<usize> {
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut previous = 0;
-    for degrees in [0, 90, 270, 0] {
-        sender.set_rotation(degrees);
-        let mut rotations = Vec::new();
-        while Instant::now() < deadline && rotations.iter().rev().take_while(|r| **r == degrees).count() < 40 {
-            if let Ok(Seen::Frame { rotation, .. }) = rx.recv_timeout(Duration::from_millis(100)) {
-                rotations.push(rotation);
-            }
+    while !wanted.is_empty() && Instant::now() < deadline {
+        if let Ok(Seen::Frame { index, rotation, .. }) = rx.recv_timeout(Duration::from_millis(100)) {
+            let index = usize::from(index);
+            assert_eq!(rotation, expected(index), "frame {index}");
+            wanted.retain(|i| *i != index);
         }
-        let turned = rotations.iter().position(|r| *r == degrees).unwrap_or(rotations.len());
-        assert!(
-            rotations[..turned].iter().all(|r| *r == previous),
-            "frames before the turn to {degrees} keep {previous}: {rotations:?}"
-        );
-        assert!(
-            rotations.len() - turned >= 40 && rotations[turned..].iter().all(|r| *r == degrees),
-            "every frame after the turn to {degrees} keeps it: {rotations:?}"
-        );
-        previous = degrees;
     }
+    wanted
+}
+
+#[test]
+fn frames_carry_the_rotation_the_sender_last_gave() {
+    let sender = Sender::new(turned_video(|index| Some(turn_at(index))), [127, 0, 0, 1].into());
+    let (session, rx) = start_session(&sender);
+    let turns = vec![5, 6, 15, 16, 30, 31, 35, 36, 45, 46];
+    assert_eq!(check_rotations(&rx, turns.clone(), turn_at), Vec::<usize>::new());
+
+    assert_eq!(check_rotations(&rx, vec![16], turn_at), Vec::<usize>::new());
+    let answer = sender.restart(&session.restart_ice(false).unwrap()).unwrap();
+    session.apply_answer(&answer).unwrap();
+    while rx.try_recv().is_ok() {}
+    let before_key_frame = (17..30).collect::<Vec<_>>();
+    let missed = check_rotations(&rx, before_key_frame.clone(), turn_at);
+    assert!(
+        missed.len() < before_key_frame.len(),
+        "no frame between the restart and the next key frame came"
+    );
+    assert_eq!(check_rotations(&rx, turns, turn_at), Vec::<usize>::new());
+    session.stop();
+}
+
+#[test]
+fn a_new_stream_starts_upright() {
+    let mut video = turned_video(|index| (index < 30).then_some(90));
+    video.frames[30].new_stream = true;
+    let sender = Sender::new(video, [127, 0, 0, 1].into());
+    let (session, rx) = start_session(&sender);
+    let expected = |index| if index < 30 { 90 } else { 0 };
+    assert_eq!(
+        check_rotations(&rx, vec![1, 29, 30, 31, 59], expected),
+        Vec::<usize>::new()
+    );
+    assert_eq!(check_rotations(&rx, vec![0, 1], expected), Vec::<usize>::new());
     session.stop();
 }

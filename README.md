@@ -104,7 +104,9 @@ A sender whose picture turns, as a phone's camera or a simulated device does whe
 can keep sending frames of the same shape and say how to turn them in the video orientation
 header extension (3GPP TS 26.114 section 7.4.5). Each `VideoFrame` carries that as `rotation`,
 the clockwise turn in degrees that shows the picture upright. Senders give it on key frames and
-when it changes, so the session keeps the last value for the frames in between.
+when it changes, so the session keeps the last value for the frames in between. The value
+belongs to the RTP stream that gave it. A new stream on the same media section, with a new SSRC,
+starts at 0 until it gives its own, while an ICE restart keeps the stream and its value.
 
 ## Use from Swift
 
@@ -134,8 +136,9 @@ display. Enqueue that buffer on a `StreamVideoView`, which is backed by an
 drops frames up to the next key frame and calls its `keyframeNeeded` closure, which can call
 `requestKeyframe()` on the session.
 
-`AccessUnit` and the decoder's `Frame` carry the sender's `rotation`. `StreamVideoView` shows a
-frame as it is, so an app that receives turned pictures applies the rotation itself.
+`AccessUnit` and the decoder's `Frame` carry the sender's `rotation` as a `VideoRotation`, one of
+four quarter turns. `StreamVideoView` shows a frame as it is, so an app that receives turned
+pictures applies the rotation itself.
 
 The package needs iOS 17 and runs on devices and Apple silicon simulators. It carries a privacy
 manifest, `PrivacyInfo.xcprivacy`, that declares no tracking and no collected data.
@@ -206,7 +209,7 @@ cargo run --release -p rork-stream-dev-server -- --fps 30 build/sample-30fps.h26
 `make-test-video.sh` renders a sample scene from `scripts/test-video`, a list that scrolls while
 two shapes cross it, as a 720×1566 portrait clip at 30 and 60 fps. An H.264 file carries no frame
 rate, so the dev server's `--fps` sets the pace and should match the clip. `--rotation 90`
-marks the video as turned, so a receiver shows it upright by turning it 90 degrees clockwise.
+marks every frame as turned, so a receiver shows it upright by turning it 90 degrees clockwise.
 
 In a second terminal, generate the demo project with [Tuist](https://tuist.dev), which
 [mise](https://mise.jdx.dev) installs at the version `demo/mise.toml` and `demo/mise.lock` pin, and open it:
