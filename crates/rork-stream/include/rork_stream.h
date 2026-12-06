@@ -80,7 +80,8 @@ int32_t rork_stream_session_restart_ice(const RorkStreamSession *session, bool r
 // Adds a candidate the peer trickled, as its a=candidate line or the line's value, after the offer.
 // ufrag is the ICE username fragment of the answer it belongs to, or NULL when the line names it or
 // it belongs to the answer the session waits for, or the latest one. An empty candidate ends the
-// peer's candidates. A candidate named by an mDNS host name is refused, as names are not resolved.
+// peer's candidates. A candidate whose address is a host name is refused, since names are not
+// resolved.
 int32_t rork_stream_session_add_remote_candidate(const RorkStreamSession *session, const char *candidate,
                                                  const char *ufrag);
 

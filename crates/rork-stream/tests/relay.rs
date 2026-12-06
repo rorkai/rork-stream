@@ -386,10 +386,10 @@ fn relay_only_reaches_a_peer_that_admits_only_signaled_candidates() {
     // Each relayed candidate is held back until the sender has turned the relay away, then
     // passed on, and media has to follow. An ICE restart allocates a new relayed address, which
     // the sender lets in only once it is signaled too.
-    let stream = |mid: &str| {
+    let stream = |mid: &str, mut held: Vec<String>| {
         let refused = sender.refused();
         let deadline = Instant::now() + Duration::from_secs(10);
-        let (mut held, mut forwarded, mut frames) = (Vec::new(), false, 0);
+        let (mut forwarded, mut frames) = (false, 0);
         while Instant::now() < deadline && frames < 30 {
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(Seen::Candidate(candidate, at)) => {
@@ -411,15 +411,54 @@ fn relay_only_reaches_a_peer_that_admits_only_signaled_candidates() {
         }
         (forwarded, frames)
     };
-    let (forwarded, frames) = stream(&bundle_tag(&answer));
+    let (forwarded, frames) = stream(&bundle_tag(&answer), Vec::new());
     assert!(forwarded, "the session reported its relayed candidate");
     assert!(frames >= 30, "got {frames} frames");
 
+    let decoy = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = decoy.local_addr().unwrap().port();
+    sender
+        .add_remote_candidate(&format!("candidate:1 1 udp 2122260223 127.0.0.1 {port} typ host"))
+        .unwrap();
     let restart = sender.restart(&session.restart_ice(true).unwrap()).unwrap();
     session.apply_answer(&restart).unwrap();
-    while rx.try_recv().is_ok() {}
-    let (forwarded, frames) = stream(&bundle_tag(&restart));
-    session.stop();
+    let mid = bundle_tag(&restart);
+    let gathered = rx
+        .try_iter()
+        .filter_map(|seen| match seen {
+            Seen::Candidate(candidate, at) => {
+                assert_eq!(at, mid);
+                Some(candidate)
+            }
+            _ => None,
+        })
+        .collect();
+    let (forwarded, frames) = stream(&mid, gathered);
     assert!(forwarded, "the session reported its new relayed candidate");
     assert!(frames >= 30, "got {frames} frames after the restart");
+
+    // The decoy was signaled before the restart, so the sender has to turn it away now.
+    let refused = sender.refused();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sender.refused() == refused && Instant::now() < deadline {
+        decoy.send_to(b"decoy", sender_address(&answer)).unwrap();
+        let _ = rx.recv_timeout(Duration::from_millis(20));
+    }
+    session.stop();
+    assert!(
+        sender.refused() > refused,
+        "the sender still lets in a candidate signaled before the restart"
+    );
+}
+
+/// The address of the host candidate in the sender's answer.
+fn sender_address(answer: &str) -> SocketAddr {
+    answer
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("a=candidate:"))
+        .and_then(|value| {
+            let fields = value.split_whitespace().collect::<Vec<_>>();
+            format!("{}:{}", fields.get(4)?, fields.get(5)?).parse().ok()
+        })
+        .expect("the answer's host candidate")
 }

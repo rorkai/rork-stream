@@ -444,8 +444,8 @@ impl Session {
     /// when it waits for none. A candidate that comes before its answer is kept until the answer
     /// is applied, and one whose answer an ICE restart replaced is dropped. An IPv4 UDP
     /// candidate gets an IPv6 copy under the network's NAT64 prefix, as one in the answer does.
-    /// A candidate named by an mDNS host name (RFC 8828), as a browser gives its host addresses,
-    /// is refused, because the session does not resolve names.
+    /// A candidate whose address is a host name, such as the mDNS name (RFC 8828) a browser
+    /// gives for a host address, is refused, because the session does not resolve names.
     pub fn add_remote_candidate(&self, candidate: &str, ufrag: Option<&str>) -> Result<(), Error> {
         let line = candidate.trim();
         let value = line.strip_prefix("a=").unwrap_or(line);
@@ -455,10 +455,10 @@ impl Session {
         if value
             .split_whitespace()
             .nth(4)
-            .is_some_and(|address| address.ends_with(".local"))
+            .is_some_and(|address| address.parse::<IpAddr>().is_err())
         {
             return Err(Error::Sdp(
-                "the candidate's address is an mDNS name, which the session does not resolve".into(),
+                "the candidate's address is a host name, which the session does not resolve".into(),
             ));
         }
         let mut parsed = Candidate::from_sdp_string(value).map_err(|e| Error::Sdp(e.to_string()))?;

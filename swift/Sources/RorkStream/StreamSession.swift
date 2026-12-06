@@ -180,8 +180,8 @@ public final class StreamSession: @unchecked Sendable {
     ///     as an `RTCIceCandidate`'s `usernameFragment` holds it. Without it, the candidate
     ///     belongs to the answer its line names, or else to the answer the session waits for, or
     ///     the latest one.
-    /// - Throws: ``Failure`` when the candidate does not parse or names its address by an mDNS
-    ///   host name, which the session does not resolve, before the offer, or after the session
+    /// - Throws: ``Failure`` when the candidate does not parse or gives a host name as its
+    ///   address, which the session does not resolve, before the offer, or after the session
     ///   stopped.
     public func addRemoteCandidate(_ candidate: String, usernameFragment: String? = nil) throws {
         try call { rork_stream_session_add_remote_candidate(handle, candidate, usernameFragment) }
