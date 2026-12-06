@@ -382,31 +382,44 @@ fn relay_only_reaches_a_peer_that_admits_only_signaled_candidates() {
     session.apply_answer(&answer).unwrap();
     let (tx, rx) = mpsc::channel();
     session.start(Box::new(Collect(tx))).unwrap();
-    let tag = bundle_tag(&answer);
 
-    // The relayed candidate is held back until the sender has turned the relay away once.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let (mut held, mut forwarded, mut frames) = (Vec::new(), false, 0);
-    while Instant::now() < deadline && frames < 30 {
-        match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(Seen::Candidate(candidate, mid)) => {
-                assert_eq!(mid, tag);
-                held.push(candidate);
+    // Each relayed candidate is held back until the sender has turned the relay away, then
+    // passed on, and media has to follow. An ICE restart allocates a new relayed address, which
+    // the sender lets in only once it is signaled too.
+    let stream = |mid: &str| {
+        let refused = sender.refused();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (mut held, mut forwarded, mut frames) = (Vec::new(), false, 0);
+        while Instant::now() < deadline && frames < 30 {
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(Seen::Candidate(candidate, at)) => {
+                    assert_eq!(at, mid);
+                    held.push(candidate);
+                }
+                Ok(Seen::Frame) => {
+                    assert!(forwarded, "media came before the candidate was signaled");
+                    frames += 1;
+                }
+                Ok(Seen::State(_) | Seen::Path(_)) | Err(_) => {}
             }
-            Ok(Seen::Frame) => {
-                assert!(forwarded, "media came before the candidate was signaled");
-                frames += 1;
+            if sender.refused() > refused {
+                for candidate in held.drain(..) {
+                    sender.add_remote_candidate(&candidate).unwrap();
+                    forwarded = true;
+                }
             }
-            Ok(Seen::State(_) | Seen::Path(_)) | Err(_) => {}
         }
-        if sender.refused() > 0 {
-            for candidate in held.drain(..) {
-                sender.add_remote_candidate(&candidate).unwrap();
-                forwarded = true;
-            }
-        }
-    }
-    session.stop();
+        (forwarded, frames)
+    };
+    let (forwarded, frames) = stream(&bundle_tag(&answer));
     assert!(forwarded, "the session reported its relayed candidate");
     assert!(frames >= 30, "got {frames} frames");
+
+    let restart = sender.restart(&session.restart_ice(true).unwrap()).unwrap();
+    session.apply_answer(&restart).unwrap();
+    while rx.try_recv().is_ok() {}
+    let (forwarded, frames) = stream(&bundle_tag(&restart));
+    session.stop();
+    assert!(forwarded, "the session reported its new relayed candidate");
+    assert!(frames >= 30, "got {frames} frames after the restart");
 }

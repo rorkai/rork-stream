@@ -407,6 +407,7 @@ impl Session {
             }
             let answer = SdpAnswer::from_sdp_string(sdp).map_err(|e| Error::Sdp(e.to_string()))?;
             let pending = setup.pending.take().expect("checked above");
+            let early = std::mem::take(&mut setup.early);
             setup
                 .rtc
                 .sdp_api()
@@ -417,7 +418,7 @@ impl Session {
             setup.remote_ufrags = ice_ufrag(sdp).into_iter().collect();
             setup.bundle_mid = bundle_mid(sdp).unwrap_or_default().to_owned();
             let ufrag = setup.remote_ufrags.last().cloned();
-            for trickled in std::mem::take(&mut setup.early) {
+            for trickled in early {
                 if trickled.fits(ufrag.as_deref()) {
                     setup.rtc.add_remote_candidate(trickled.candidate);
                     setup.remote_v4.extend(trickled.v4);
@@ -437,11 +438,22 @@ impl Session {
     /// when it waits for none. A candidate that comes before its answer is kept until the answer
     /// is applied, and one whose answer an ICE restart replaced is dropped. An IPv4 UDP
     /// candidate gets an IPv6 copy under the network's NAT64 prefix, as one in the answer does.
+    /// A candidate named by an mDNS host name (RFC 8828), as a browser gives its host addresses,
+    /// is refused, because the session does not resolve names.
     pub fn add_remote_candidate(&self, candidate: &str, ufrag: Option<&str>) -> Result<(), Error> {
         let line = candidate.trim();
         let value = line.strip_prefix("a=").unwrap_or(line);
         if value.is_empty() || value == "end-of-candidates" {
             return Ok(());
+        }
+        if value
+            .split_whitespace()
+            .nth(4)
+            .is_some_and(|address| address.ends_with(".local"))
+        {
+            return Err(Error::Sdp(
+                "the candidate's address is an mDNS name, which the session does not resolve".into(),
+            ));
         }
         let mut parsed = Candidate::from_sdp_string(value).map_err(|e| Error::Sdp(e.to_string()))?;
         if let Some(ufrag) = ufrag {
