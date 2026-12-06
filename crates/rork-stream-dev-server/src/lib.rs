@@ -152,8 +152,9 @@ struct Current {
 enum Signal {
     /// An offer that restarts ICE, and where its answer goes.
     Restart(String, mpsc::Sender<io::Result<String>>),
-    /// The address of a candidate the receiver trickled.
-    Candidate(SocketAddr),
+    /// The address of a candidate the receiver trickled, and the ICE username fragment of the
+    /// offer it belongs to when it names one.
+    Candidate(SocketAddr, Option<String>),
 }
 
 /// What a session keeps about its receiver.
@@ -161,7 +162,8 @@ struct Viewer {
     /// The first offer's ICE username fragments.
     ufrags: Vec<String>,
     /// The addresses the offer's candidates name, the only ones a session that takes signaled
-    /// candidates only lets packets in from, with those trickled later. `None` lets in any.
+    /// candidates only lets packets in from, with those trickled later. An accepted restart offer
+    /// starts the list again. `None` lets in any.
     admitted: Option<Vec<SocketAddr>>,
     /// The sender's count of packets turned away.
     refused: Arc<AtomicU64>,
@@ -228,10 +230,9 @@ impl Sender {
     /// the line's value.
     pub fn add_remote_candidate(&self, candidate: &str) -> io::Result<()> {
         let line = candidate.trim();
-        let address = Candidate::from_sdp_string(line.strip_prefix("a=").unwrap_or(line))
-            .map_err(invalid)?
-            .addr();
-        self.signal(None, Signal::Candidate(address))
+        let candidate = Candidate::from_sdp_string(line.strip_prefix("a=").unwrap_or(line)).map_err(invalid)?;
+        let ufrag = candidate.ufrag().map(str::to_owned);
+        self.signal(None, Signal::Candidate(candidate.addr(), ufrag))
     }
 
     /// Answers `offer` like [`Sender::answer`] and returns the new session's number too.
@@ -443,16 +444,16 @@ fn run(
         while let Ok(signal) = signals.try_recv() {
             let (offer, reply) = match signal {
                 Signal::Restart(offer, reply) => (offer, reply),
-                Signal::Candidate(address) => {
-                    if let Some(admitted) = &mut admitted {
+                Signal::Candidate(address, ufrag) => {
+                    let current = seen.last().expect("the first offer's credentials");
+                    if let Some(admitted) = &mut admitted
+                        && ufrag.is_none_or(|ufrag| current.contains(&ufrag))
+                    {
                         admitted.push(address);
                     }
                     continue;
                 }
             };
-            if let Some(admitted) = &mut admitted {
-                admitted.extend(addresses(&offer));
-            }
             let credentials = ufrags(&offer);
             let answer = match (&last_answer, seen.iter().position(|c| *c == credentials)) {
                 (Some(answer), Some(i)) if i == seen.len() - 1 => Ok(answer.clone()),
@@ -462,6 +463,9 @@ fn run(
                     .and_then(|offer| rtc.sdp_api().accept_offer(offer).map_err(invalid))
                     .map(|answer| {
                         seen.push(credentials);
+                        if let Some(admitted) = &mut admitted {
+                            *admitted = addresses(&offer);
+                        }
                         let answer = answer.to_sdp_string();
                         last_answer = Some(answer.clone());
                         answer

@@ -66,13 +66,13 @@ pub struct RorkStreamCallbacks {
         Option<extern "C" fn(context: *mut c_void, channel: i32, data: *const u8, len: usize, binary: bool)>,
     /// Media started to arrive over a `RORK_STREAM_PATH_*` path, at first and after each change.
     pub on_path: Option<extern "C" fn(context: *mut c_void, path: i32)>,
+    /// The session will not use `context` again. Called exactly once, last, after the start
+    /// call, also when starting fails.
+    pub on_release: Option<extern "C" fn(context: *mut c_void)>,
     /// The session gathered a candidate that no offer carries, given as the NUL-terminated value
     /// of its `a=candidate` line and the mid of the bundled transport's media section, for
     /// signaling that trickles it to the peer.
     pub on_local_candidate: Option<extern "C" fn(context: *mut c_void, candidate: *const c_char, mid: *const c_char)>,
-    /// The session will not use `context` again. Called exactly once, last, after the start
-    /// call, also when starting fails.
-    pub on_release: Option<extern "C" fn(context: *mut c_void)>,
 }
 
 struct CallbackHandler(RorkStreamCallbacks);
