@@ -284,3 +284,107 @@ fn a_handler_stops_the_session_while_another_thread_waits_in_stop() {
         .collect::<Vec<_>>();
     assert_eq!(states.last(), Some(&State::Closed));
 }
+
+/// Announces a channel before two negotiated ones, on the stream ids either DTLS role picks first.
+/// The announced channel takes an id of its role's parity, which must not be one a negotiated
+/// channel already claims, so all three open.
+#[test]
+fn an_announced_channel_leaves_negotiated_streams_alone() {
+    let sender = Sender::new(Video::synthetic(120, 30, 1_000, 60), [127, 0, 0, 1].into());
+    sender.add_negotiated_channel(1);
+    let session = Session::new(Config {
+        interfaces: Interfaces::Loopback,
+        relay_only: false,
+    });
+    session.add_video().unwrap();
+    let announced = session.add_channel("announced", true, None).unwrap();
+    let even = session.add_negotiated_channel("even", 0, true, None).unwrap();
+    let odd = session.add_negotiated_channel("odd", 1, true, None).unwrap();
+    assert_eq!(
+        (announced, even, odd),
+        (0, 1, 2),
+        "indices follow the order of the calls"
+    );
+    let offer = session.create_offer().unwrap();
+    session.apply_answer(&sender.answer(&offer).unwrap()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    session.start(Box::new(Collect(tx))).unwrap();
+
+    // Each channel sends its index. The sender has the announced channel and stream 1 only, so
+    // just those two echo, and an index that named the other negotiated stream gets the echo
+    // meant for `odd`.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (mut opened, mut echoed) = (Vec::new(), Vec::new());
+    while Instant::now() < deadline && (opened.len() < 3 || echoed.len() < 2) {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Seen::Open(index)) => {
+                opened.push(index);
+                session.send(index, &[index as u8], true).unwrap();
+            }
+            Ok(Seen::Data(index, data)) => {
+                assert_eq!(data, [index as u8], "the echo came back on the channel it was sent on");
+                echoed.push(index);
+            }
+            _ => {}
+        }
+    }
+    session.stop();
+    opened.sort();
+    echoed.sort();
+    assert_eq!(opened, [announced, even, odd], "every channel opened");
+    assert_eq!(
+        echoed,
+        [announced, odd],
+        "the echoes came on the channels the sender has"
+    );
+}
+
+/// The offer lists its sections in the order they were added. Every data channel shares the one
+/// application section, which sits where the first channel was added.
+#[test]
+fn the_offer_keeps_the_order_sections_were_added_in() {
+    let session = Session::new(Config {
+        interfaces: Interfaces::Loopback,
+        relay_only: false,
+    });
+    assert!(session.create_offer().is_err(), "an empty session has nothing to offer");
+    session.add_channel("announced", true, None).unwrap();
+    session.add_video().unwrap();
+    session.add_negotiated_channel("control", 1, true, None).unwrap();
+    session.add_audio().unwrap();
+    let offer = session.create_offer().unwrap();
+    let kinds = offer
+        .lines()
+        .filter_map(|line| line.strip_prefix("m="))
+        .filter_map(|media| media.split(' ').next())
+        .collect::<Vec<_>>();
+    assert_eq!(kinds, ["application", "video", "audio"]);
+}
+
+/// An answer that parses but does not fit the offer is refused, and the session stays offered, so
+/// a second offer cannot register the same negotiated stream again.
+#[test]
+fn a_refused_answer_leaves_the_session_offered() {
+    let sender = Sender::new(Video::synthetic(120, 30, 1_000, 60), [127, 0, 0, 1].into());
+    let session = Session::new(Config {
+        interfaces: Interfaces::Loopback,
+        relay_only: false,
+    });
+    session.add_video().unwrap();
+    session.add_negotiated_channel("control", 1, true, None).unwrap();
+    session.create_offer().unwrap();
+
+    let other = Session::new(Config {
+        interfaces: Interfaces::Loopback,
+        relay_only: false,
+    });
+    other.add_audio().unwrap();
+    let misfit = sender.answer(&other.create_offer().unwrap()).unwrap();
+    assert!(
+        session.apply_answer(&misfit).is_err(),
+        "the answer to another offer is refused"
+    );
+
+    assert!(session.add_negotiated_channel("control", 1, true, None).is_err());
+    assert!(session.create_offer().is_err());
+}
