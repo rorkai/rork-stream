@@ -299,7 +299,7 @@ fn a_handler_stops_the_session_while_another_thread_waits_in_stop() {
 /// frames without it.
 #[test]
 fn frames_carry_the_rotation_the_sender_last_gave() {
-    let sender = Sender::new(Video::synthetic(120, 30, 20_000, 60), [127, 0, 0, 1].into());
+    let sender = Sender::new(Video::synthetic(120, 30, 1_000, 60), [127, 0, 0, 1].into());
     let session = Session::new(Config {
         interfaces: Interfaces::Loopback,
         relay_only: false,
