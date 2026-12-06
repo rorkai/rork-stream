@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use str0m::change::SdpOffer;
+use str0m::channel::ChannelConfig;
 use str0m::config::DtlsVersion;
 use str0m::format::Codec;
 use str0m::media::{Direction, MediaKind, MediaTime, Mid};
@@ -143,6 +144,7 @@ pub struct Sender {
     ip: IpAddr,
     signaled_only: AtomicBool,
     refused: Arc<AtomicU64>,
+    negotiated: Mutex<Vec<u16>>,
     current: Mutex<Option<Current>>,
     sessions: AtomicU64,
 }
@@ -193,6 +195,7 @@ impl Sender {
             ip,
             signaled_only: AtomicBool::new(false),
             refused: Arc::new(AtomicU64::new(0)),
+            negotiated: Mutex::new(Vec::new()),
             current: Mutex::new(None),
             // Numbering from the clock keeps a session URL from an earlier run of the server
             // from naming a session of this one.
@@ -232,6 +235,13 @@ impl Sender {
         self.signal(None, Signal::Candidate(candidate.addr(), ufrag))
     }
 
+    /// Sets up a channel on SCTP stream `id` in the sessions answered from now on, for a receiver
+    /// that adds the same negotiated channel. Its messages are echoed like those on announced
+    /// channels.
+    pub fn add_negotiated_channel(&self, id: u16) {
+        self.negotiated.lock().unwrap().push(id);
+    }
+
     /// Answers `offer` like [`Sender::answer`] and returns the new session's number too.
     fn open(&self, offer: &str) -> io::Result<(u64, String)> {
         let viewer = Viewer {
@@ -251,6 +261,12 @@ impl Sender {
         let local = socket.local_addr()?;
         rtc.add_local_candidate(Candidate::host(local, "udp").map_err(invalid)?);
         let answer = rtc.sdp_api().accept_offer(offer).map_err(invalid)?;
+        for &id in self.negotiated.lock().unwrap().iter() {
+            rtc.direct_api().create_data_channel(ChannelConfig {
+                negotiated: Some(id),
+                ..ChannelConfig::default()
+            });
+        }
 
         let stop = Arc::new(AtomicBool::new(false));
         let (signals, inbox) = mpsc::channel();

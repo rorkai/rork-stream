@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use mio::net::UdpSocket;
 use mio::{Events, Interest, Poll, Token, Waker};
-use str0m::change::{SdpAnswer, SdpPendingOffer};
+use str0m::change::{SdpAnswer, SdpApi, SdpPendingOffer};
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::config::DtlsVersion;
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
@@ -222,10 +222,20 @@ enum Section {
     Channel(ChannelConfig),
 }
 
+impl Section {
+    fn channel(&self) -> Option<&ChannelConfig> {
+        match self {
+            Section::Channel(config) => Some(config),
+            _ => None,
+        }
+    }
+}
+
 struct Setup {
     rtc: Rtc,
     sections: Vec<Section>,
     sockets: Vec<UdpSocket>,
+    offered: bool,
     pending: Option<SdpPendingOffer>,
     answered: bool,
     // The peer's IPv4 UDP candidates, from the answer or trickled, which an IPv6-only network
@@ -280,6 +290,7 @@ impl Session {
                 rtc,
                 sections: Vec::new(),
                 sockets: Vec::new(),
+                offered: false,
                 pending: None,
                 answered: false,
                 remote_v4: Vec::new(),
@@ -327,9 +338,46 @@ impl Session {
     }
 
     /// Adds a data channel and returns its index. With `max_retransmits` the channel gives up on
-    /// a message after that many retransmissions (RFC 8831 section 6.1).
+    /// a message after that many retransmissions (RFC 8831 section 6.1). Every channel shares one
+    /// application section, which the offer lists where the first channel was added.
     pub fn add_channel(&self, label: &str, ordered: bool, max_retransmits: Option<u16>) -> Result<usize, Error> {
+        self.push_channel(label, ordered, max_retransmits, None)
+    }
+
+    /// Adds a data channel on the SCTP stream `id` and returns its index, for a peer that sets up
+    /// the same channel on its own instead of waiting for it to be announced, as `negotiated:
+    /// true` does in a browser (W3C WebRTC section 6.1). Both sides agree on the id, the order
+    /// and the retransmissions beforehand, and the label is never sent. Stream 65535 is reserved.
+    /// The id has to be below the number of streams the peer allows when SCTP starts (RFC 4960
+    /// section 5.1.1), which the session cannot see. A channel above it still opens, and the
+    /// peer drops what is sent on it.
+    pub fn add_negotiated_channel(
+        &self,
+        label: &str,
+        id: u16,
+        ordered: bool,
+        max_retransmits: Option<u16>,
+    ) -> Result<usize, Error> {
+        self.push_channel(label, ordered, max_retransmits, Some(id))
+    }
+
+    fn push_channel(
+        &self,
+        label: &str,
+        ordered: bool,
+        max_retransmits: Option<u16>,
+        negotiated: Option<u16>,
+    ) -> Result<usize, Error> {
         self.with_unoffered(|setup| {
+            if let Some(id) = negotiated {
+                if id == u16::MAX {
+                    return Err(Error::State("SCTP stream 65535 is reserved"));
+                }
+                let taken = |s: &Section| matches!(s, Section::Channel(c) if c.negotiated == Some(id));
+                if setup.sections.iter().any(taken) {
+                    return Err(Error::State("the session already has a channel on that SCTP stream"));
+                }
+            }
             let reliability = match max_retransmits {
                 Some(retransmits) => Reliability::MaxRetransmits { retransmits },
                 None => Reliability::Reliable,
@@ -338,6 +386,7 @@ impl Session {
                 label: label.to_owned(),
                 ordered,
                 reliability,
+                negotiated,
                 ..ChannelConfig::default()
             }));
             Ok(setup
@@ -361,6 +410,9 @@ impl Session {
         let relay_only = self.config.relay_only;
         let has_relay = self.ice_servers().iter().any(|s| ServerUrl::parse(&s.url).is_some());
         self.with_unoffered(|setup| {
+            if setup.sections.is_empty() {
+                return Err(Error::State("the offer has no media and no data channel"));
+            }
             let addresses = if relay_only {
                 Vec::new()
             } else {
@@ -378,8 +430,11 @@ impl Session {
             if setup.sockets.is_empty() && !has_relay {
                 return Err(Error::NoAddress);
             }
+            setup.offered = true;
             let mut api = setup.rtc.sdp_api();
-            for section in std::mem::take(&mut setup.sections) {
+            let sections = std::mem::take(&mut setup.sections);
+            let mut channels = Some(sections.iter().filter_map(Section::channel).cloned().collect());
+            for section in &sections {
                 match section {
                     Section::Video => {
                         setup.video = Some(api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None));
@@ -387,7 +442,11 @@ impl Session {
                     Section::Audio => {
                         api.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
                     }
-                    Section::Channel(config) => setup.channels.push(api.add_channel_with_config(config)),
+                    Section::Channel(_) => {
+                        if let Some(channels) = channels.take() {
+                            setup.channels = add_channels(&mut api, channels);
+                        }
+                    }
                 }
             }
             let (offer, pending) = api
@@ -473,7 +532,7 @@ impl Session {
             v4: RemoteV4::parse(value.strip_prefix("candidate:").unwrap_or(value)),
         };
         if let Step::Setup(setup) = &mut *self.step.lock().unwrap() {
-            if setup.pending.is_none() && !setup.answered {
+            if !setup.offered {
                 return Err(Error::State("create the offer before adding the peer's candidates"));
             }
             if !setup.answered {
@@ -615,7 +674,7 @@ impl Session {
 
     fn with_unoffered<T>(&self, f: impl FnOnce(&mut Setup) -> Result<T, Error>) -> Result<T, Error> {
         self.with_setup(|setup| {
-            if setup.pending.is_some() || setup.answered {
+            if setup.offered {
                 return Err(Error::State("the session already offered"));
             }
             f(setup)
@@ -1405,6 +1464,21 @@ fn clockwise_degrees(orientation: VideoOrientation) -> u16 {
     u16::from(orientation as u8) * 90
 }
 
+/// Adds the data channels to the offer and returns their ids in the callers' order. Negotiated
+/// channels go first, because str0m gives streams to announced channels in the order channels
+/// were added and does not skip a stream that a later negotiated channel claims.
+fn add_channels(api: &mut SdpApi, channels: Vec<ChannelConfig>) -> Vec<ChannelId> {
+    let mut ids = vec![None; channels.len()];
+    let (negotiated, announced): (Vec<_>, Vec<_>) = channels
+        .into_iter()
+        .enumerate()
+        .partition(|(_, config)| config.negotiated.is_some());
+    for (index, config) in negotiated.into_iter().chain(announced) {
+        ids[index] = Some(api.add_channel_with_config(config));
+    }
+    ids.into_iter().flatten().collect()
+}
+
 /// Whether an access unit's first IDR slice starts at macroblock 0, so the picture is whole from
 /// its top. A frame whose leading slices were lost still counts as a key frame by NAL type.
 /// `first_mb_in_slice` is the slice header's first field, an Exp-Golomb code that is the single
@@ -1427,7 +1501,26 @@ fn starts_picture(access_unit: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{bundle_mid, ice_ufrag, starts_picture};
+    use super::{Config, Session, bundle_mid, ice_ufrag, starts_picture};
+    use crate::Interfaces;
+
+    #[test]
+    fn a_negotiated_stream_takes_one_channel() {
+        let session = Session::new(Config {
+            interfaces: Interfaces::Loopback,
+            relay_only: false,
+        });
+        assert_eq!(session.add_channel("events", true, None).unwrap(), 0);
+        assert_eq!(session.add_negotiated_channel("input", 1, true, None).unwrap(), 1);
+        assert!(session.add_negotiated_channel("again", 1, false, Some(0)).is_err());
+        assert!(
+            session
+                .add_negotiated_channel("reserved", u16::MAX, true, None)
+                .is_err()
+        );
+        assert_eq!(session.add_negotiated_channel("trace", 2, true, None).unwrap(), 2);
+        assert!(session.create_offer().unwrap().contains("m=application"));
+    }
 
     #[test]
     fn the_bundled_transport_takes_its_own_ufrag_over_the_session_one() {
