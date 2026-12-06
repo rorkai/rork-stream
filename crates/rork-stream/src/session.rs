@@ -205,6 +205,15 @@ enum Section {
     Channel(ChannelConfig),
 }
 
+impl Section {
+    fn channel(&self) -> Option<&ChannelConfig> {
+        match self {
+            Section::Channel(config) => Some(config),
+            _ => None,
+        }
+    }
+}
+
 struct Setup {
     rtc: Rtc,
     sections: Vec<Section>,
@@ -307,7 +316,8 @@ impl Session {
     }
 
     /// Adds a data channel and returns its index. With `max_retransmits` the channel gives up on
-    /// a message after that many retransmissions (RFC 8831 section 6.1).
+    /// a message after that many retransmissions (RFC 8831 section 6.1). Every channel shares one
+    /// application section, which the offer lists where the first channel was added.
     pub fn add_channel(&self, label: &str, ordered: bool, max_retransmits: Option<u16>) -> Result<usize, Error> {
         self.push_channel(label, ordered, max_retransmits, None)
     }
@@ -377,6 +387,9 @@ impl Session {
         let relay_only = self.config.relay_only;
         let has_relay = self.ice_servers().iter().any(|s| ServerUrl::parse(&s.url).is_some());
         self.with_unoffered(|setup| {
+            if setup.sections.is_empty() {
+                return Err(Error::State("the offer has no media and no data channel"));
+            }
             let addresses = if relay_only {
                 Vec::new()
             } else {
@@ -396,8 +409,9 @@ impl Session {
             }
             setup.offered = true;
             let mut api = setup.rtc.sdp_api();
-            let mut channels = Vec::new();
-            for section in std::mem::take(&mut setup.sections) {
+            let sections = std::mem::take(&mut setup.sections);
+            let mut channels = Some(sections.iter().filter_map(Section::channel).cloned().collect());
+            for section in &sections {
                 match section {
                     Section::Video => {
                         setup.video = Some(api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None));
@@ -405,10 +419,13 @@ impl Session {
                     Section::Audio => {
                         api.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
                     }
-                    Section::Channel(config) => channels.push(config),
+                    Section::Channel(_) => {
+                        if let Some(channels) = channels.take() {
+                            setup.channels = add_channels(&mut api, channels);
+                        }
+                    }
                 }
             }
-            setup.channels = add_channels(&mut api, channels);
             let (offer, pending) = api
                 .apply()
                 .ok_or(Error::State("the offer has no media and no data channel"))?;

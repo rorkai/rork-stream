@@ -99,6 +99,7 @@ fn receives_video_and_echoes_input() {
 #[test]
 fn an_announced_channel_leaves_negotiated_streams_alone() {
     let sender = Sender::new(Video::synthetic(120, 30, 1_000, 60), [127, 0, 0, 1].into());
+    sender.add_negotiated_channel(1);
     let session = Session::new(Config {
         interfaces: Interfaces::Loopback,
         relay_only: false,
@@ -117,16 +118,55 @@ fn an_announced_channel_leaves_negotiated_streams_alone() {
     let (tx, rx) = mpsc::channel();
     session.start(Box::new(Collect(tx))).unwrap();
 
+    // Each channel sends its index. The sender has the announced channel and stream 1 only, so
+    // just those two echo, and an index that named the other negotiated stream gets the echo
+    // meant for `odd`.
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut open = Vec::new();
-    while Instant::now() < deadline && open.len() < 3 {
-        if let Ok(Seen::Open(index)) = rx.recv_timeout(Duration::from_millis(100)) {
-            open.push(index);
+    let (mut opened, mut echoed) = (Vec::new(), Vec::new());
+    while Instant::now() < deadline && (opened.len() < 3 || echoed.len() < 2) {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Seen::Open(index)) => {
+                opened.push(index);
+                session.send(index, &[index as u8], true).unwrap();
+            }
+            Ok(Seen::Data(index, data)) => {
+                assert_eq!(data, [index as u8], "the echo came back on the channel it was sent on");
+                echoed.push(index);
+            }
+            _ => {}
         }
     }
     session.stop();
-    open.sort();
-    assert_eq!(open, [0, 1, 2], "every channel opened");
+    opened.sort();
+    echoed.sort();
+    assert_eq!(opened, [announced, even, odd], "every channel opened");
+    assert_eq!(
+        echoed,
+        [announced, odd],
+        "the echoes came on the channels the sender has"
+    );
+}
+
+/// The offer lists its sections in the order they were added. Every data channel shares the one
+/// application section, which sits where the first channel was added.
+#[test]
+fn the_offer_keeps_the_order_sections_were_added_in() {
+    let session = Session::new(Config {
+        interfaces: Interfaces::Loopback,
+        relay_only: false,
+    });
+    assert!(session.create_offer().is_err(), "an empty session has nothing to offer");
+    session.add_channel("announced", true, None).unwrap();
+    session.add_video().unwrap();
+    session.add_negotiated_channel("control", 1, true, None).unwrap();
+    session.add_audio().unwrap();
+    let offer = session.create_offer().unwrap();
+    let kinds = offer
+        .lines()
+        .filter_map(|line| line.strip_prefix("m="))
+        .filter_map(|media| media.split(' ').next())
+        .collect::<Vec<_>>();
+    assert_eq!(kinds, ["application", "video", "audio"]);
 }
 
 /// An answer that parses but does not fit the offer is refused, and the session stays offered, so

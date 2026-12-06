@@ -120,7 +120,9 @@ public final class StreamSession: @unchecked Sendable {
     ///   - maxRetransmits: How often a message is resent before it is dropped, or nil for a
     ///     reliable channel.
     ///   - negotiatedID: The SCTP stream both sides agreed on, from 0 to 65534, or nil to
-    ///     announce the channel.
+    ///     announce the channel. It has to be below the number of streams the peer allows, which
+    ///     the session cannot check. A channel above it opens, but the peer drops what is sent
+    ///     on it.
     /// - Returns: The channel, to send on and to match in delegate calls.
     /// - Throws: ``Failure`` after the offer, or when another channel has the same stream.
     public func addChannel(
