@@ -14,6 +14,7 @@ enum Seen {
         keyframe: bool,
         len: usize,
         rotation: u16,
+        rtp_time: u64,
     },
     Open(usize),
     Data(usize, Vec<u8>),
@@ -31,6 +32,7 @@ impl Handler for Collect {
             keyframe: frame.keyframe,
             len: frame.data.len(),
             rotation: frame.rotation,
+            rtp_time: frame.rtp_time,
         });
     }
     fn channel_open(&mut self, index: usize) {
@@ -251,6 +253,7 @@ impl Handler for StopsOnClose {
             keyframe: frame.keyframe,
             len: frame.data.len(),
             rotation: frame.rotation,
+            rtp_time: frame.rtp_time,
         });
     }
     fn channel_open(&mut self, _: usize) {}
@@ -306,10 +309,12 @@ fn turn_at(index: usize) -> u16 {
     }
 }
 
+const TURNED_FPS: u32 = 30;
+
 /// Frames of about 2.5 KB, so each spans three RTP packets and only the last one carries the
 /// rotation.
 fn turned_video(rotation: impl Fn(usize) -> Option<u16>) -> Video {
-    let mut video = Video::synthetic(60, 30, 2_500, 30);
+    let mut video = Video::synthetic(60, 30, 2_500, TURNED_FPS);
     for (index, frame) in video.frames.iter_mut().enumerate() {
         frame.rotation = rotation(index);
     }
@@ -329,16 +334,37 @@ fn start_session(sender: &Sender) -> (Session, mpsc::Receiver<Seen>) {
     (session, rx)
 }
 
+/// The index and RTP time of the next frame within `deadline`, after checking its rotation
+/// against `expected`.
+fn next_checked(
+    rx: &mpsc::Receiver<Seen>,
+    expected: &impl Fn(usize) -> u16,
+    deadline: Instant,
+) -> Option<(usize, u64)> {
+    while Instant::now() < deadline {
+        if let Ok(Seen::Frame {
+            index,
+            rotation,
+            rtp_time,
+            ..
+        }) = rx.recv_timeout(Duration::from_millis(100))
+        {
+            let index = usize::from(index);
+            assert_eq!(rotation, expected(index), "frame {index}");
+            return Some((index, rtp_time));
+        }
+    }
+    None
+}
+
 /// Receives frames until each of `wanted` came, checking every frame's rotation against
 /// `expected`, and returns the ones that never came.
 fn check_rotations(rx: &mpsc::Receiver<Seen>, mut wanted: Vec<usize>, expected: impl Fn(usize) -> u16) -> Vec<usize> {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !wanted.is_empty() && Instant::now() < deadline {
-        if let Ok(Seen::Frame { index, rotation, .. }) = rx.recv_timeout(Duration::from_millis(100)) {
-            let index = usize::from(index);
-            assert_eq!(rotation, expected(index), "frame {index}");
-            wanted.retain(|i| *i != index);
-        }
+    while !wanted.is_empty()
+        && let Some((index, _)) = next_checked(rx, &expected, deadline)
+    {
+        wanted.retain(|i| *i != index);
     }
     wanted
 }
@@ -350,15 +376,30 @@ fn frames_carry_the_rotation_the_sender_last_gave() {
     let turns = vec![5, 6, 15, 16, 30, 31, 35, 36, 45, 46];
     assert_eq!(check_rotations(&rx, turns.clone(), turn_at), Vec::<usize>::new());
 
-    assert_eq!(check_rotations(&rx, vec![16], turn_at), Vec::<usize>::new());
+    // Restarts ICE after frame 16. Frames 17 to 29 carry no rotation, so one of them from the
+    // same pass of the clip, which its RTP time tells apart from a later pass, has to read the
+    // 180 that frame 15 gave before the restart.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut turned = None;
+    while turned.is_none()
+        && let Some((index, rtp_time)) = next_checked(&rx, &turn_at, deadline)
+    {
+        turned = (index == 16).then_some(rtp_time);
+    }
+    let key_frame = turned.expect("frame 16 came") + 14 * u64::from(90_000 / TURNED_FPS);
     let answer = sender.restart(&session.restart_ice(false).unwrap()).unwrap();
     session.apply_answer(&answer).unwrap();
     while rx.try_recv().is_ok() {}
-    let before_key_frame = (17..30).collect::<Vec<_>>();
-    let missed = check_rotations(&rx, before_key_frame.clone(), turn_at);
+    let mut kept = false;
+    while !kept
+        && let Some((index, rtp_time)) = next_checked(&rx, &turn_at, deadline)
+        && rtp_time < key_frame
+    {
+        kept = (17..30).contains(&index);
+    }
     assert!(
-        missed.len() < before_key_frame.len(),
-        "no frame between the restart and the next key frame came"
+        kept,
+        "no frame without a rotation came between the restart and the next key frame"
     );
     assert_eq!(check_rotations(&rx, turns, turn_at), Vec::<usize>::new());
     session.stop();
