@@ -161,6 +161,12 @@ impl RorkStreamSession {
         LAST_ERROR.with(|last| *last.borrow_mut() = text);
         code
     }
+
+    /// Keeps `reason` as the last error and returns `RORK_STREAM_ERR_ARGUMENT`.
+    fn refuse(&self, reason: &str) -> i32 {
+        LAST_ERROR.with(|last| *last.borrow_mut() = CString::new(reason).unwrap_or_default());
+        RORK_STREAM_ERR_ARGUMENT
+    }
 }
 
 unsafe fn session<'a>(ptr: *const RorkStreamSession) -> Option<&'a RorkStreamSession> {
@@ -281,7 +287,7 @@ pub unsafe extern "C" fn rork_stream_session_add_channel(
         return RORK_STREAM_ERR_ARGUMENT;
     };
     let Some(retransmits) = retransmits(max_retransmits) else {
-        return RORK_STREAM_ERR_ARGUMENT;
+        return s.refuse("max_retransmits is above 65535");
     };
     match s.session.add_channel(label, ordered, retransmits) {
         Ok(index) => index as i32,
@@ -309,9 +315,11 @@ pub unsafe extern "C" fn rork_stream_session_add_negotiated_channel(
     let Some(label) = (unsafe { text(label) }) else {
         return RORK_STREAM_ERR_ARGUMENT;
     };
-    let id = u16::try_from(id).ok().filter(|id| *id != u16::MAX);
-    let (Some(id), Some(retransmits)) = (id, retransmits(max_retransmits)) else {
-        return RORK_STREAM_ERR_ARGUMENT;
+    let Some(id) = u16::try_from(id).ok().filter(|id| *id != u16::MAX) else {
+        return s.refuse("a negotiated channel's SCTP stream is outside 0 to 65534");
+    };
+    let Some(retransmits) = retransmits(max_retransmits) else {
+        return s.refuse("max_retransmits is above 65535");
     };
     match s.session.add_negotiated_channel(label, id, ordered, retransmits) {
         Ok(index) => index as i32,

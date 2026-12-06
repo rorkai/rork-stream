@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use mio::net::UdpSocket;
 use mio::{Events, Interest, Poll, Token, Waker};
-use str0m::change::{SdpAnswer, SdpPendingOffer};
+use str0m::change::{SdpAnswer, SdpApi, SdpPendingOffer};
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::config::DtlsVersion;
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
@@ -209,6 +209,7 @@ struct Setup {
     rtc: Rtc,
     sections: Vec<Section>,
     sockets: Vec<UdpSocket>,
+    offered: bool,
     pending: Option<SdpPendingOffer>,
     answered: bool,
     // The answer's IPv4 UDP candidates, which an IPv6-only network reaches only through NAT64.
@@ -261,6 +262,7 @@ impl Session {
                 rtc,
                 sections: Vec::new(),
                 sockets: Vec::new(),
+                offered: false,
                 pending: None,
                 answered: false,
                 remote_v4: Vec::new(),
@@ -314,6 +316,9 @@ impl Session {
     /// the same channel on its own instead of waiting for it to be announced, as `negotiated:
     /// true` does in a browser (W3C WebRTC section 6.1). Both sides agree on the id, the order
     /// and the retransmissions beforehand, and the label is never sent. Stream 65535 is reserved.
+    /// The id has to be below the number of streams the peer allows when SCTP starts (RFC 4960
+    /// section 5.1.1), which the session cannot see. A channel above it still opens, and the
+    /// peer drops what is sent on it.
     pub fn add_negotiated_channel(
         &self,
         label: &str,
@@ -389,7 +394,9 @@ impl Session {
             if setup.sockets.is_empty() && !has_relay {
                 return Err(Error::NoAddress);
             }
+            setup.offered = true;
             let mut api = setup.rtc.sdp_api();
+            let mut channels = Vec::new();
             for section in std::mem::take(&mut setup.sections) {
                 match section {
                     Section::Video => {
@@ -398,9 +405,10 @@ impl Session {
                     Section::Audio => {
                         api.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
                     }
-                    Section::Channel(config) => setup.channels.push(api.add_channel_with_config(config)),
+                    Section::Channel(config) => channels.push(config),
                 }
             }
+            setup.channels = add_channels(&mut api, channels);
             let (offer, pending) = api
                 .apply()
                 .ok_or(Error::State("the offer has no media and no data channel"))?;
@@ -561,7 +569,7 @@ impl Session {
 
     fn with_unoffered<T>(&self, f: impl FnOnce(&mut Setup) -> Result<T, Error>) -> Result<T, Error> {
         self.with_setup(|setup| {
-            if setup.pending.is_some() || setup.answered {
+            if setup.offered {
                 return Err(Error::State("the session already offered"));
             }
             f(setup)
@@ -1220,6 +1228,21 @@ fn routable(address: SocketAddr) -> bool {
 /// expects them.
 fn relayed_address(relay: &Relay) -> SocketAddr {
     relay.relayed.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)))
+}
+
+/// Adds the data channels to the offer and returns their ids in the callers' order. Negotiated
+/// channels go first, because str0m gives streams to announced channels in the order channels
+/// were added and does not skip a stream that a later negotiated channel claims.
+fn add_channels(api: &mut SdpApi, channels: Vec<ChannelConfig>) -> Vec<ChannelId> {
+    let mut ids = vec![None; channels.len()];
+    let (negotiated, announced): (Vec<_>, Vec<_>) = channels
+        .into_iter()
+        .enumerate()
+        .partition(|(_, config)| config.negotiated.is_some());
+    for (index, config) in negotiated.into_iter().chain(announced) {
+        ids[index] = Some(api.add_channel_with_config(config));
+    }
+    ids.into_iter().flatten().collect()
 }
 
 /// Whether an access unit's first IDR slice starts at macroblock 0, so the picture is whole from
