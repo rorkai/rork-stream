@@ -526,7 +526,7 @@ impl Session {
             v4: RemoteV4::parse(value.strip_prefix("candidate:").unwrap_or(value)),
         };
         if let Step::Setup(setup) = &mut *self.step.lock().unwrap() {
-            if setup.pending.is_none() && !setup.answered {
+            if !setup.offered {
                 return Err(Error::State("create the offer before adding the peer's candidates"));
             }
             if !setup.answered {
