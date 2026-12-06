@@ -51,8 +51,9 @@ typedef struct RorkStreamCallbacks {
     void (*on_channel_data)(void *context, int32_t channel, const uint8_t *data, size_t len, bool binary);
     // Media started to arrive over a RORK_STREAM_PATH_* path, at first and after each change.
     void (*on_path)(void *context, int32_t path);
-    // A candidate no offer carries, as the value of its a=candidate line, to trickle to the peer.
-    void (*on_local_candidate)(void *context, const char *candidate);
+    // A candidate no offer carries, as the value of its a=candidate line, and the mid of the
+    // bundled transport's media section, to trickle to the peer.
+    void (*on_local_candidate)(void *context, const char *candidate, const char *mid);
     // Called exactly once, last, when the session no longer uses context, also when starting fails.
     void (*on_release)(void *context);
 } RorkStreamCallbacks;
@@ -77,7 +78,11 @@ int32_t rork_stream_session_apply_answer(const RorkStreamSession *session, const
 // A second call before the answer returns the same offer, with relay_only taken from it.
 int32_t rork_stream_session_restart_ice(const RorkStreamSession *session, bool relay_only, char **offer);
 // Adds a candidate the peer trickled, as its a=candidate line or the line's value, after the offer.
-int32_t rork_stream_session_add_remote_candidate(const RorkStreamSession *session, const char *candidate);
+// ufrag is the ICE username fragment of the answer it belongs to, or NULL when the line names it or
+// it belongs to the answer the session waits for, or the latest one. An empty candidate ends the
+// peer's candidates.
+int32_t rork_stream_session_add_remote_candidate(const RorkStreamSession *session, const char *candidate,
+                                                 const char *ufrag);
 
 int32_t rork_stream_session_start(const RorkStreamSession *session, RorkStreamCallbacks callbacks);
 int32_t rork_stream_session_send(const RorkStreamSession *session, int32_t channel, const uint8_t *data,

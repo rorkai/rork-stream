@@ -20,7 +20,7 @@ enum Seen {
     State(State),
     Path(Path),
     Frame,
-    Candidate(String),
+    Candidate(String, String),
 }
 
 struct Collect(mpsc::Sender<Seen>);
@@ -38,8 +38,8 @@ impl Handler for Collect {
     fn path(&mut self, path: Path) {
         let _ = self.0.send(Seen::Path(path));
     }
-    fn local_candidate(&mut self, candidate: &str) {
-        let _ = self.0.send(Seen::Candidate(candidate.to_owned()));
+    fn local_candidate(&mut self, candidate: &str, mid: &str) {
+        let _ = self.0.send(Seen::Candidate(candidate.to_owned(), mid.to_owned()));
     }
 }
 
@@ -143,6 +143,12 @@ impl Drop for Relay {
     }
 }
 
+/// The mid the answer's `BUNDLE` group names first, which trickled candidates are signaled under.
+fn bundle_tag(answer: &str) -> String {
+    let group = answer.lines().find_map(|l| l.strip_prefix("a=group:BUNDLE "));
+    group.and_then(|g| g.split_whitespace().next()).unwrap().to_owned()
+}
+
 /// Streams for a few seconds and returns the paths reported and the number of frames.
 fn stream(relay: &Relay, relay_only: bool) -> (Vec<Path>, usize) {
     stream_through(&format!("turn:{}", relay.address), relay_only)
@@ -170,7 +176,7 @@ fn stream_through(url: &str, relay_only: bool) -> (Vec<Path>, usize) {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Seen::Path(path)) => paths.push(path),
             Ok(Seen::Frame) => frames += 1,
-            Ok(Seen::State(_) | Seen::Candidate(_)) | Err(_) => {}
+            Ok(Seen::State(_) | Seen::Candidate(..)) | Err(_) => {}
         }
     }
     session.stop();
@@ -282,7 +288,7 @@ fn an_ice_restart_moves_a_running_session_onto_the_relay() {
                 }
                 Ok(Seen::Frame) if paths.last() == Some(&path) => seen += 1,
                 Ok(Seen::Frame) => {}
-                Ok(Seen::State(_) | Seen::Candidate(_)) | Err(_) => {}
+                Ok(Seen::State(_) | Seen::Candidate(..)) | Err(_) => {}
             }
         }
         seen
@@ -314,15 +320,18 @@ fn candidates_missing_from_the_offers_are_reported() {
     });
     session.add_video().unwrap();
     let offer = session.create_offer().unwrap();
-    session.apply_answer(&sender.answer(&offer).unwrap()).unwrap();
+    let answer = sender.answer(&offer).unwrap();
+    session.apply_answer(&answer).unwrap();
     let (tx, rx) = mpsc::channel();
     session.start(Box::new(Collect(tx))).unwrap();
+    let tag = bundle_tag(&answer);
 
     // Collects the candidates reported until those wanted came or ten seconds passed.
     let gather = |wanted: &[&str]| {
         let (deadline, mut seen) = (Instant::now() + Duration::from_secs(10), Vec::<String>::new());
         while Instant::now() < deadline && !wanted.iter().all(|kind| seen.iter().any(|c| c.contains(kind))) {
-            if let Ok(Seen::Candidate(candidate)) = rx.recv_timeout(Duration::from_millis(100)) {
+            if let Ok(Seen::Candidate(candidate, mid)) = rx.recv_timeout(Duration::from_millis(100)) {
+                assert_eq!(mid, tag, "{candidate}");
                 seen.push(candidate);
             }
         }
@@ -351,4 +360,53 @@ fn candidates_missing_from_the_offers_are_reported() {
         after.iter().any(|c| c.contains(" typ relay") && *c != first[0]),
         "{after:?}"
     );
+}
+
+#[test]
+fn relay_only_reaches_a_peer_that_admits_only_signaled_candidates() {
+    let relay = Relay::start();
+    let sender = Sender::new(Video::synthetic(120, 30, 20_000, 60), [127, 0, 0, 1].into());
+    sender.set_signaled_only(true);
+    let session = Session::new(Config {
+        interfaces: Interfaces::Loopback,
+        relay_only: true,
+    });
+    session.add_ice_server(IceServer {
+        url: format!("turn:{}", relay.address),
+        username: Some("user".into()),
+        credential: Some("password".into()),
+    });
+    session.add_video().unwrap();
+    let offer = session.create_offer().unwrap();
+    let answer = sender.answer(&offer).unwrap();
+    session.apply_answer(&answer).unwrap();
+    let (tx, rx) = mpsc::channel();
+    session.start(Box::new(Collect(tx))).unwrap();
+    let tag = bundle_tag(&answer);
+
+    // The relayed candidate is held back until the sender has turned the relay away once.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (mut held, mut forwarded, mut frames) = (Vec::new(), false, 0);
+    while Instant::now() < deadline && frames < 30 {
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(Seen::Candidate(candidate, mid)) => {
+                assert_eq!(mid, tag);
+                held.push(candidate);
+            }
+            Ok(Seen::Frame) => {
+                assert!(forwarded, "media came before the candidate was signaled");
+                frames += 1;
+            }
+            Ok(Seen::State(_) | Seen::Path(_)) | Err(_) => {}
+        }
+        if sender.refused() > 0 {
+            for candidate in held.drain(..) {
+                sender.add_remote_candidate(&candidate).unwrap();
+                forwarded = true;
+            }
+        }
+    }
+    session.stop();
+    assert!(forwarded, "the session reported its relayed candidate");
+    assert!(frames >= 30, "got {frames} frames");
 }
