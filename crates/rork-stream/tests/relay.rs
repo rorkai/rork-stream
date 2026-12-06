@@ -20,6 +20,7 @@ enum Seen {
     State(State),
     Path(Path),
     Frame,
+    Candidate(String, String),
 }
 
 struct Collect(mpsc::Sender<Seen>);
@@ -36,6 +37,9 @@ impl Handler for Collect {
     fn channel_data(&mut self, _: usize, _: &[u8], _: bool) {}
     fn path(&mut self, path: Path) {
         let _ = self.0.send(Seen::Path(path));
+    }
+    fn local_candidate(&mut self, candidate: &str, mid: &str) {
+        let _ = self.0.send(Seen::Candidate(candidate.to_owned(), mid.to_owned()));
     }
 }
 
@@ -139,6 +143,12 @@ impl Drop for Relay {
     }
 }
 
+/// The mid the answer's `BUNDLE` group names first, which trickled candidates are signaled under.
+fn bundle_tag(answer: &str) -> String {
+    let group = answer.lines().find_map(|l| l.strip_prefix("a=group:BUNDLE "));
+    group.and_then(|g| g.split_whitespace().next()).unwrap().to_owned()
+}
+
 /// Streams for a few seconds and returns the paths reported and the number of frames.
 fn stream(relay: &Relay, relay_only: bool) -> (Vec<Path>, usize) {
     stream_through(&format!("turn:{}", relay.address), relay_only)
@@ -166,7 +176,7 @@ fn stream_through(url: &str, relay_only: bool) -> (Vec<Path>, usize) {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Seen::Path(path)) => paths.push(path),
             Ok(Seen::Frame) => frames += 1,
-            Ok(Seen::State(_)) | Err(_) => {}
+            Ok(Seen::State(_) | Seen::Candidate(..)) | Err(_) => {}
         }
     }
     session.stop();
@@ -278,7 +288,7 @@ fn an_ice_restart_moves_a_running_session_onto_the_relay() {
                 }
                 Ok(Seen::Frame) if paths.last() == Some(&path) => seen += 1,
                 Ok(Seen::Frame) => {}
-                Ok(Seen::State(_)) | Err(_) => {}
+                Ok(Seen::State(_) | Seen::Candidate(..)) | Err(_) => {}
             }
         }
         seen
@@ -293,4 +303,162 @@ fn an_ice_restart_moves_a_running_session_onto_the_relay() {
     assert_eq!(take(Path::Relay(RelayTransport::Udp), 30), 30);
     session.stop();
     assert_eq!(paths, [Path::Direct, Path::Relay(RelayTransport::Udp)]);
+}
+
+#[test]
+fn candidates_missing_from_the_offers_are_reported() {
+    let relay = Relay::start();
+    let sender = Sender::new(Video::synthetic(120, 30, 20_000, 60), [127, 0, 0, 1].into());
+    let session = Session::new(Config {
+        interfaces: Interfaces::Loopback,
+        relay_only: false,
+    });
+    session.add_ice_server(IceServer {
+        url: format!("turn:{}", relay.address),
+        username: Some("user".into()),
+        credential: Some("password".into()),
+    });
+    session.add_video().unwrap();
+    let offer = session.create_offer().unwrap();
+    let answer = sender.answer(&offer).unwrap();
+    session.apply_answer(&answer).unwrap();
+    let (tx, rx) = mpsc::channel();
+    session.start(Box::new(Collect(tx))).unwrap();
+    let tag = bundle_tag(&answer);
+
+    // Collects the candidates reported until those wanted came or ten seconds passed.
+    let gather = |wanted: &[&str]| {
+        let (deadline, mut seen) = (Instant::now() + Duration::from_secs(10), Vec::<String>::new());
+        while Instant::now() < deadline && !wanted.iter().all(|kind| seen.iter().any(|c| c.contains(kind))) {
+            if let Ok(Seen::Candidate(candidate, mid)) = rx.recv_timeout(Duration::from_millis(100)) {
+                assert_eq!(mid, tag, "{candidate}");
+                seen.push(candidate);
+            }
+        }
+        seen
+    };
+    let first = gather(&[" typ relay"]);
+    assert_eq!(
+        first.len(),
+        1,
+        "only the relayed candidate is missing from the offer: {first:?}"
+    );
+    assert!(first[0].starts_with("candidate:"), "{first:?}");
+    assert!(!offer.contains(" typ relay"));
+
+    let restart = session.restart_ice(false).unwrap();
+    session.apply_answer(&sender.restart(&restart).unwrap()).unwrap();
+    let after = gather(&[" typ host", " typ relay"]);
+    session.stop();
+    assert!(
+        after
+            .iter()
+            .any(|c| c.contains(" 127.0.0.1 ") && c.contains(" typ host")),
+        "{after:?}"
+    );
+    assert!(
+        after.iter().any(|c| c.contains(" typ relay") && *c != first[0]),
+        "{after:?}"
+    );
+}
+
+#[test]
+fn relay_only_reaches_a_peer_that_admits_only_signaled_candidates() {
+    let relay = Relay::start();
+    let sender = Sender::new(Video::synthetic(120, 30, 20_000, 60), [127, 0, 0, 1].into());
+    sender.set_signaled_only(true);
+    let session = Session::new(Config {
+        interfaces: Interfaces::Loopback,
+        relay_only: true,
+    });
+    session.add_ice_server(IceServer {
+        url: format!("turn:{}", relay.address),
+        username: Some("user".into()),
+        credential: Some("password".into()),
+    });
+    session.add_video().unwrap();
+    let offer = session.create_offer().unwrap();
+    let answer = sender.answer(&offer).unwrap();
+    session.apply_answer(&answer).unwrap();
+    let (tx, rx) = mpsc::channel();
+    session.start(Box::new(Collect(tx))).unwrap();
+
+    // Each relayed candidate is held back until the sender has turned the relay away, then
+    // passed on, and media has to follow. An ICE restart allocates a new relayed address, which
+    // the sender lets in only once it is signaled too.
+    let stream = |mid: &str, mut held: Vec<String>| {
+        let refused = sender.refused();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (mut forwarded, mut frames) = (false, 0);
+        while Instant::now() < deadline && frames < 30 {
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(Seen::Candidate(candidate, at)) => {
+                    assert_eq!(at, mid);
+                    held.push(candidate);
+                }
+                Ok(Seen::Frame) => {
+                    assert!(forwarded, "media came before the candidate was signaled");
+                    frames += 1;
+                }
+                Ok(Seen::State(_) | Seen::Path(_)) | Err(_) => {}
+            }
+            if sender.refused() > refused {
+                for candidate in held.drain(..) {
+                    sender.add_remote_candidate(&candidate).unwrap();
+                    forwarded = true;
+                }
+            }
+        }
+        (forwarded, frames)
+    };
+    let (forwarded, frames) = stream(&bundle_tag(&answer), Vec::new());
+    assert!(forwarded, "the session reported its relayed candidate");
+    assert!(frames >= 30, "got {frames} frames");
+
+    let decoy = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = decoy.local_addr().unwrap().port();
+    sender
+        .add_remote_candidate(&format!("candidate:1 1 udp 2122260223 127.0.0.1 {port} typ host"))
+        .unwrap();
+    let restart = sender.restart(&session.restart_ice(true).unwrap()).unwrap();
+    session.apply_answer(&restart).unwrap();
+    let mid = bundle_tag(&restart);
+    let gathered = rx
+        .try_iter()
+        .filter_map(|seen| match seen {
+            Seen::Candidate(candidate, at) => {
+                assert_eq!(at, mid);
+                Some(candidate)
+            }
+            _ => None,
+        })
+        .collect();
+    let (forwarded, frames) = stream(&mid, gathered);
+    assert!(forwarded, "the session reported its new relayed candidate");
+    assert!(frames >= 30, "got {frames} frames after the restart");
+
+    // The decoy was signaled before the restart, so the sender has to turn it away now.
+    let refused = sender.refused();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sender.refused() == refused && Instant::now() < deadline {
+        decoy.send_to(b"decoy", sender_address(&answer)).unwrap();
+        let _ = rx.recv_timeout(Duration::from_millis(20));
+    }
+    session.stop();
+    assert!(
+        sender.refused() > refused,
+        "the sender still lets in a candidate signaled before the restart"
+    );
+}
+
+/// The address of the host candidate in the sender's answer.
+fn sender_address(answer: &str) -> SocketAddr {
+    answer
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("a=candidate:"))
+        .and_then(|value| {
+            let fields = value.split_whitespace().collect::<Vec<_>>();
+            format!("{}:{}", fields.get(4)?, fields.get(5)?).parse().ok()
+        })
+        .expect("the answer's host candidate")
 }

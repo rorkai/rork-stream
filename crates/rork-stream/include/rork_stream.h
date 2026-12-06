@@ -43,7 +43,9 @@ typedef struct RorkStreamSession RorkStreamSession;
 typedef struct RorkStreamCallbacks {
     void *context;
     void (*on_state)(void *context, int32_t state);
-    void (*on_video)(void *context, const uint8_t *data, size_t len, uint64_t rtp_time, bool keyframe);
+    // rotation is the clockwise turn in degrees, 0, 90, 180 or 270, that shows the picture upright.
+    void (*on_video)(void *context, const uint8_t *data, size_t len, uint64_t rtp_time, bool keyframe,
+                     int32_t rotation);
     void (*on_channel_open)(void *context, int32_t channel);
     void (*on_channel_close)(void *context, int32_t channel);
     void (*on_channel_data)(void *context, int32_t channel, const uint8_t *data, size_t len, bool binary);
@@ -51,6 +53,9 @@ typedef struct RorkStreamCallbacks {
     void (*on_path)(void *context, int32_t path);
     // Called exactly once, last, when the session no longer uses context, also when starting fails.
     void (*on_release)(void *context);
+    // A candidate no offer carries, as the value of its a=candidate line, and the mid of the
+    // bundled transport's media section, to trickle to the peer.
+    void (*on_local_candidate)(void *context, const char *candidate, const char *mid);
 } RorkStreamCallbacks;
 
 // With relay_only the session uses only candidates relayed by the TURN servers it is given.
@@ -77,6 +82,13 @@ int32_t rork_stream_session_apply_answer(const RorkStreamSession *session, const
 // Stores an offer that restarts ICE on a running session in *offer, freed like the first offer.
 // A second call before the answer returns the same offer, with relay_only taken from it.
 int32_t rork_stream_session_restart_ice(const RorkStreamSession *session, bool relay_only, char **offer);
+// Adds a candidate the peer trickled, as its a=candidate line or the line's value, after the offer.
+// ufrag is the ICE username fragment of the answer it belongs to, or NULL when the line names it or
+// it belongs to the answer the session waits for, or the latest one. An empty candidate ends the
+// peer's candidates. A candidate whose address is a host name is refused, since names are not
+// resolved.
+int32_t rork_stream_session_add_remote_candidate(const RorkStreamSession *session, const char *candidate,
+                                                 const char *ufrag);
 
 int32_t rork_stream_session_start(const RorkStreamSession *session, RorkStreamCallbacks callbacks);
 int32_t rork_stream_session_send(const RorkStreamSession *session, int32_t channel, const uint8_t *data,

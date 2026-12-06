@@ -72,20 +72,30 @@ session.add_ice_server(IceServer {
 });
 ```
 
-Relayed candidates are not in the offer. The sender learns them from the checks that arrive from
-them, which suits a sender that answers checks rather than sends its own, such as an ICE lite one.
+Relayed candidates are not in the offer. The handler's `local_candidate` reports each one once
+it is allocated, as the value of its `a=candidate` line with the mid that the answer's `BUNDLE`
+group names first, for signaling that trickles candidates (RFC 8838). A sender that answers
+checks rather than sends its own, such as an ICE lite one, learns them from the checks that
+arrive and can do without. Candidates the sender trickles go to `add_remote_candidate` at any
+time after the offer, with the ICE username fragment of the answer they belong to when the
+signaling carries it. A candidate that comes before its answer waits for it, one left over from
+an answer that an ICE restart replaced is dropped, and an empty one ends the sender's candidates.
+A candidate whose address is a host name, such as the mDNS name (RFC 8828) a browser gives for
+a host address, is refused with an error, because the session does not resolve names. Such a
+sender is reached through its server reflexive or relayed candidates instead.
 
 On an IPv6-only network with NAT64, the session finds the network's prefix by looking up
-`ipv4only.arpa` (RFC 7050) and adds an IPv6 address under it for each IPv4 UDP candidate in the
-answer (RFC 6052), so the direct path works through the NAT64. A TURN server named by an IPv4
-address, or by a name without an IPv6 one, gets the same treatment.
+`ipv4only.arpa` (RFC 7050) and adds an IPv6 address under it for each IPv4 UDP candidate of the
+sender, in the answer or trickled (RFC 6052), so the direct path works through the NAT64. A TURN
+server named by an IPv4 address, or by a name without an IPv6 one, gets the same treatment.
 
 When the network changes or the path fails, `restart_ice` returns an offer that restarts ICE
 (RFC 8445 section 9), which the caller sends to the sender, and `apply_answer` takes its answer.
 Media keeps flowing on the old path until then. The session then binds sockets on the addresses
 the host has at that moment and starts allocating again on the TURN servers it was started
-with, and the new pairs are checked as the allocations come in. `apply_answer` returns before
-any of that succeeds, so a relay-only session whose TURN servers stay unreachable ends with
+with, and the new pairs are checked as the allocations come in. The restart offer carries no
+candidates, so `local_candidate` reports the new host and relayed ones. `apply_answer` returns
+before any of that succeeds, so a relay-only session whose TURN servers stay unreachable ends with
 `Failed`, and the caller opens a new one. Noticing the change is the caller's, such as through
 `NWPathMonitor` on Apple platforms, because so is signaling. `restart_ice(true)` reconnects
 through the relays alone. Calling `restart_ice`
@@ -97,6 +107,14 @@ again before the answer returns the same offer, so a late answer still fits.
 After a gap in the RTP sequence, the session holds frames back until the next key frame and
 sends a picture loss indication (RFC 4585) at most every 300 ms. So every access unit it hands
 over decodes.
+
+A sender whose picture turns, as a phone's camera or a simulated device does when it rotates,
+can keep sending frames of the same shape and say how to turn them in the video orientation
+header extension (3GPP TS 26.114 section 7.4.5). Each `VideoFrame` carries that as `rotation`,
+the clockwise turn in degrees that shows the picture upright. Senders give it on key frames and
+when it changes, so the session keeps the last value for the frames in between. The value
+belongs to the RTP stream that gave it. A new stream on the same media section, with a new SSRC,
+starts at 0 until it gives its own, while an ICE restart keeps the stream and its value.
 
 ## Use from Swift
 
@@ -125,6 +143,10 @@ display. Enqueue that buffer on a `StreamVideoView`, which is backed by an
 `AVSampleBufferDisplayLayer`. When decoding falls more than eight frames behind, the decoder
 drops frames up to the next key frame and calls its `keyframeNeeded` closure, which can call
 `requestKeyframe()` on the session.
+
+`AccessUnit` and the decoder's `Frame` carry the sender's `rotation` as a `VideoRotation`, one of
+four quarter turns. `StreamVideoView` shows a frame as it is, so an app that receives turned
+pictures applies the rotation itself.
 
 The package needs iOS 17 and runs on devices and Apple silicon simulators. It carries a privacy
 manifest, `PrivacyInfo.xcprivacy`, that declares no tracking and no collected data.
@@ -164,9 +186,14 @@ cargo test
 
 `crates/rork-stream/tests/streaming.rs` connects the client to the dev server over
 127.0.0.1. It checks that 30 KB frames arrive whole and in order and that a data channel
-message comes back. `crates/rork-stream/tests/relay.rs` runs a TURN server in the test process
-and checks that a relay-only session streams through it, that the direct path wins the race when
-it works, and that a relay-only session fails when its relay is unreachable.
+message comes back. It also turns the picture while streaming and checks that every frame after
+each turn reports it, including the frames that do not carry the extension.
+`crates/rork-stream/tests/relay.rs` runs a TURN server in the test process and checks that a
+relay-only session streams through it, that the direct path wins the race when it works, and
+that a relay-only session fails when its relay is unreachable. With `Sender::set_signaled_only`
+the dev server lets in packets only from candidates that signaling named, so a relay-only session
+reaches it only once the relayed candidate that `local_candidate` reported is passed to
+`Sender::add_remote_candidate`.
 
 `scripts/net-lab/turn.sh` runs the receiver through [coturn](https://github.com/coturn/coturn)
 in Docker, with the sender's address unreachable and with all UDP blocked, and prints the path,
@@ -189,7 +216,8 @@ cargo run --release -p rork-stream-dev-server -- --fps 30 build/sample-30fps.h26
 
 `make-test-video.sh` renders a sample scene from `scripts/test-video`, a list that scrolls while
 two shapes cross it, as a 720×1566 portrait clip at 30 and 60 fps. An H.264 file carries no frame
-rate, so the dev server's `--fps` sets the pace and should match the clip.
+rate, so the dev server's `--fps` sets the pace and should match the clip. `--rotation 90`
+marks every frame as turned, so a receiver shows it upright by turning it 90 degrees clockwise.
 
 In a second terminal, generate the demo project with [Tuist](https://tuist.dev), which
 [mise](https://mise.jdx.dev) installs at the version `demo/mise.toml` and `demo/mise.lock` pin, and open it:
@@ -256,5 +284,4 @@ at the time.
   that answers checks learns the client's public address from them anyway.
 - **IPv6 relayed addresses.** A relay allocates an IPv4 address, which reaches senders with IPv4
   candidates only.
-- **Trickle ICE.**
 - **Audio playback.** Audio packets are received and dropped.

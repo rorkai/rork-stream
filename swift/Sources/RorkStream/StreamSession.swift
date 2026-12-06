@@ -142,7 +142,8 @@ public final class StreamSession: @unchecked Sendable {
         return Channel(index: index)
     }
 
-    /// Binds the sockets and returns the complete offer, host candidates included.
+    /// Binds the sockets and returns the offer with the host candidates. Relayed candidates come
+    /// after the start, through the delegate's `session(_:didGather:mid:)`.
     ///
     /// - Returns: The SDP offer.
     /// - Throws: ``Failure`` when no local address works or the session already offered.
@@ -184,6 +185,26 @@ public final class StreamSession: @unchecked Sendable {
         try call { rork_stream_session_apply_answer(handle, sdp) }
     }
 
+    /// Adds a candidate the peer trickled, at any time after the offer, before or after
+    /// ``start(delegate:)``.
+    ///
+    /// A candidate that comes before its answer is kept until the answer is applied, and one
+    /// whose answer an ICE restart replaced is dropped.
+    ///
+    /// - Parameters:
+    ///   - candidate: The candidate's `a=candidate` line, or the line's value as an
+    ///     `RTCIceCandidate`'s `candidate` holds it. An empty one ends the peer's candidates.
+    ///   - usernameFragment: The ICE username fragment of the answer the candidate belongs to,
+    ///     as an `RTCIceCandidate`'s `usernameFragment` holds it. Without it, the candidate
+    ///     belongs to the answer its line names, or else to the answer the session waits for, or
+    ///     the latest one.
+    /// - Throws: ``Failure`` when the candidate does not parse or gives a host name as its
+    ///   address, which the session does not resolve, before the offer, or after the session
+    ///   stopped.
+    public func addRemoteCandidate(_ candidate: String, usernameFragment: String? = nil) throws {
+        try call { rork_stream_session_add_remote_candidate(handle, candidate, usernameFragment) }
+    }
+
     /// Starts the session. The delegate is held strongly until the session's thread is done with it.
     ///
     /// - Parameter delegate: The receiver of state changes, video and channel messages.
@@ -197,10 +218,15 @@ public final class StreamSession: @unchecked Sendable {
             guard let session = box.session, let state = State(rawValue: state) else { return }
             box.delegate.session(session, didChange: state)
         }
-        callbacks.on_video = { context, data, length, rtpTime, keyframe in
+        callbacks.on_video = { context, data, length, rtpTime, keyframe, rotation in
             let box = Unmanaged<CallbackBox>.fromOpaque(context!).takeUnretainedValue()
             guard let session = box.session, let data else { return }
-            let unit = AccessUnit(annexB: Data(bytes: data, count: length), rtpTime: rtpTime, isKeyframe: keyframe)
+            let unit = AccessUnit(
+                annexB: Data(bytes: data, count: length),
+                rtpTime: rtpTime,
+                isKeyframe: keyframe,
+                rotation: VideoRotation(rawValue: Int(rotation)) ?? .upright,
+            )
             box.delegate.session(session, didReceive: unit)
         }
         callbacks.on_channel_open = { context, channel in
@@ -223,6 +249,11 @@ public final class StreamSession: @unchecked Sendable {
             let box = Unmanaged<CallbackBox>.fromOpaque(context!).takeUnretainedValue()
             guard let session = box.session, let path = Path(rawValue: path) else { return }
             box.delegate.session(session, didChange: path)
+        }
+        callbacks.on_local_candidate = { context, candidate, mid in
+            let box = Unmanaged<CallbackBox>.fromOpaque(context!).takeUnretainedValue()
+            guard let session = box.session, let candidate, let mid else { return }
+            box.delegate.session(session, didGather: String(cString: candidate), mid: String(cString: mid))
         }
         callbacks.on_release = { context in
             Unmanaged<CallbackBox>.fromOpaque(context!).release()
@@ -286,6 +317,10 @@ public struct AccessUnit: Sendable {
     public let rtpTime: UInt64
     /// Whether the access unit holds an IDR picture.
     public let isKeyframe: Bool
+    /// How far to turn the picture clockwise to show it upright. The sender sets it with the
+    /// video orientation header extension and need not repeat it, so it is the last value the
+    /// sender gave for the RTP stream, and ``VideoRotation/upright`` until it gives one.
+    public let rotation: VideoRotation
 
     /// Creates an access unit, as for feeding ``H264Decoder`` from another source.
     ///
@@ -293,11 +328,25 @@ public struct AccessUnit: Sendable {
     ///   - annexB: The NAL units, each after a start code.
     ///   - rtpTime: The timestamp on the 90 kHz clock.
     ///   - isKeyframe: Whether it holds an IDR picture.
-    public init(annexB: Data, rtpTime: UInt64, isKeyframe: Bool) {
+    ///   - rotation: The clockwise turn that shows the picture upright.
+    public init(annexB: Data, rtpTime: UInt64, isKeyframe: Bool, rotation: VideoRotation = .upright) {
         self.annexB = annexB
         self.rtpTime = rtpTime
         self.isKeyframe = isKeyframe
+        self.rotation = rotation
     }
+}
+
+/// How far to turn a picture clockwise to show it upright, with the degrees as the raw value.
+public enum VideoRotation: Int, Sendable {
+    /// The picture is upright as sent.
+    case upright = 0
+    /// A quarter turn clockwise.
+    case clockwise90 = 90
+    /// A half turn.
+    case clockwise180 = 180
+    /// Three quarter turns clockwise, which is a quarter turn counterclockwise.
+    case clockwise270 = 270
 }
 
 /// Receives what a running ``StreamSession`` produces, on the session's thread.
@@ -346,11 +395,27 @@ public protocol StreamSessionDelegate: AnyObject, Sendable {
     ///   - session: The session.
     ///   - path: The path media now takes.
     func session(_ session: StreamSession, didChange path: StreamSession.Path)
+
+    /// The session gathered a candidate that no offer carries, a relayed one or a host one bound
+    /// at an ICE restart, for signaling that trickles candidates to the peer.
+    ///
+    /// A peer that answers checks from any address, as an ICE lite one does, does not need it.
+    ///
+    /// - Parameters:
+    ///   - session: The session.
+    ///   - candidate: The value of the candidate's `a=candidate` line, as an `RTCIceCandidate`'s
+    ///     `candidate` holds it. Its `ufrag` names the offer it belongs to.
+    ///   - mid: The media section of the bundled transport, the first one the answer's `BUNDLE`
+    ///     group names, as an `RTCIceCandidate`'s `sdpMid` holds it.
+    func session(_ session: StreamSession, didGather candidate: String, mid: String)
 }
 
 public extension StreamSessionDelegate {
     /// Ignores the path, for a delegate that does not show it.
     func session(_: StreamSession, didChange _: StreamSession.Path) {}
+
+    /// Ignores the candidate, for a peer that learns candidates from its checks.
+    func session(_: StreamSession, didGather _: String, mid _: String) {}
 }
 
 private final class CallbackBox {

@@ -3,8 +3,10 @@
 //! It answers an offer as an ICE-lite peer (RFC 8445 section 2.5) with one host candidate,
 //! sends a looped H.264 file or synthetic access units at a fixed frame rate, jumps to the next
 //! key frame when the receiver asks for one, and echoes every data channel message back on the
-//! channel it came from. One viewer at a time: a new offer ends the previous session, and an
-//! offer that restarts ICE goes to the running one.
+//! channel it came from. Frames can be marked as turned with the video orientation header
+//! extension, as a phone's camera or a simulated device does when it rotates, and can start a
+//! new RTP stream, as a sender that restarts its encoder does. One viewer at a time: a new offer
+//! ends the previous session, and an offer that restarts ICE goes to the running one.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -18,6 +20,7 @@ use str0m::config::DtlsVersion;
 use str0m::format::Codec;
 use str0m::media::{Direction, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
+use str0m::rtp::VideoOrientation;
 use str0m::{Candidate, Event, Input, Output, Rtc};
 
 /// One access unit in Annex B form.
@@ -27,6 +30,13 @@ pub struct Frame {
     pub data: Arc<[u8]>,
     /// Whether the access unit holds an IDR picture.
     pub keyframe: bool,
+    /// How far a receiver turns the picture clockwise to show it upright, as 0, 90, 180 or 270
+    /// degrees. The sender gives it on key frames and on the frame where it changes, as 3GPP TS
+    /// 26.114 section 7.4.5 asks, so a receiver has to remember it in between. `None` gives
+    /// nothing.
+    pub rotation: Option<u16>,
+    /// Whether the sender starts a new RTP stream, with a new SSRC, at this frame.
+    pub new_stream: bool,
 }
 
 /// The frames the sender loops over and the rate it sends them at.
@@ -51,6 +61,8 @@ impl Video {
                     frames.push(Frame {
                         data: std::mem::take(&mut current).into(),
                         keyframe,
+                        rotation: None,
+                        new_stream: false,
                     });
                 }
                 keyframe = false;
@@ -64,6 +76,8 @@ impl Video {
             frames.push(Frame {
                 data: current.into(),
                 keyframe,
+                rotation: None,
+                new_stream: false,
             });
         }
         let first_key = frames
@@ -87,6 +101,8 @@ impl Video {
                 Frame {
                     data: data.into(),
                     keyframe,
+                    rotation: None,
+                    new_stream: false,
                 }
             })
             .collect();
@@ -126,27 +142,59 @@ const MAX_OFFER_BYTES: usize = 64 * 1024;
 pub struct Sender {
     video: Arc<Video>,
     ip: IpAddr,
+    signaled_only: AtomicBool,
+    refused: Arc<AtomicU64>,
     negotiated: Mutex<Vec<u16>>,
     current: Mutex<Option<Current>>,
     sessions: AtomicU64,
 }
 
-/// The running session, with its number, its stop flag and the way to hand it a restart offer.
+/// The running session, with its number, its stop flag and the way to signal it.
 struct Current {
     id: u64,
     stop: Arc<AtomicBool>,
-    restarts: mpsc::Sender<Restart>,
+    signals: mpsc::Sender<Signal>,
 }
 
-/// An offer that restarts ICE, and where its answer goes.
-type Restart = (String, mpsc::Sender<io::Result<String>>);
+/// What the receiver signals to a running session after its first offer.
+enum Signal {
+    /// An offer that restarts ICE, and where its answer goes.
+    Restart(String, mpsc::Sender<io::Result<String>>),
+    /// The address of a candidate the receiver trickled, and the ICE username fragment of the
+    /// offer it belongs to when it names one.
+    Candidate(SocketAddr, Option<String>),
+}
+
+/// What a session keeps about its receiver.
+struct Viewer {
+    /// The first offer's ICE username fragments.
+    ufrags: Vec<String>,
+    /// The addresses the offer's candidates name, the only ones a session that takes signaled
+    /// candidates only lets packets in from, with those trickled later. An accepted restart offer
+    /// starts the list again. `None` lets in any.
+    admitted: Option<Vec<SocketAddr>>,
+    /// The sender's count of packets turned away.
+    refused: Arc<AtomicU64>,
+}
 
 impl Sender {
     /// A sender whose sessions bind and advertise `ip`.
+    ///
+    /// # Panics
+    ///
+    /// If a frame's rotation is not 0, 90, 180 or 270 degrees.
     pub fn new(video: Video, ip: IpAddr) -> Arc<Sender> {
+        assert!(
+            video.frames.iter().all(|frame| frame
+                .rotation
+                .is_none_or(|degrees| degrees.is_multiple_of(90) && degrees < 360)),
+            "a rotation is 0, 90, 180 or 270 degrees"
+        );
         Arc::new(Sender {
             video: Arc::new(video),
             ip,
+            signaled_only: AtomicBool::new(false),
+            refused: Arc::new(AtomicU64::new(0)),
             negotiated: Mutex::new(Vec::new()),
             current: Mutex::new(None),
             // Numbering from the clock keeps a session URL from an earlier run of the server
@@ -164,6 +212,29 @@ impl Sender {
         self.open(offer).map(|(_, answer)| answer)
     }
 
+    /// Makes the sessions answered from now on take packets only from the receiver's candidates
+    /// that signaling named, in its offers or through [`Sender::add_remote_candidate`], as a
+    /// peer behind a TURN server lets in only the addresses it was given permissions for (RFC
+    /// 8656 section 9). By default a session answers checks from any address, as an ICE lite
+    /// peer may.
+    pub fn set_signaled_only(&self, signaled_only: bool) {
+        self.signaled_only.store(signaled_only, Ordering::Relaxed);
+    }
+
+    /// How many packets the sessions turned away because signaling had not named their source.
+    pub fn refused(&self) -> u64 {
+        self.refused.load(Ordering::Relaxed)
+    }
+
+    /// Gives the running session a candidate the receiver trickled, as its `a=candidate` line or
+    /// the line's value.
+    pub fn add_remote_candidate(&self, candidate: &str) -> io::Result<()> {
+        let line = candidate.trim();
+        let candidate = Candidate::from_sdp_string(line.strip_prefix("a=").unwrap_or(line)).map_err(invalid)?;
+        let ufrag = candidate.ufrag().map(str::to_owned);
+        self.signal(None, Signal::Candidate(candidate.addr(), ufrag))
+    }
+
     /// Sets up a channel on SCTP stream `id` in the sessions answered from now on, for a receiver
     /// that adds the same negotiated channel. Its messages are echoed like those on announced
     /// channels.
@@ -173,7 +244,11 @@ impl Sender {
 
     /// Answers `offer` like [`Sender::answer`] and returns the new session's number too.
     fn open(&self, offer: &str) -> io::Result<(u64, String)> {
-        let credentials = ufrags(offer);
+        let viewer = Viewer {
+            ufrags: ufrags(offer),
+            admitted: self.signaled_only.load(Ordering::Relaxed).then(|| addresses(offer)),
+            refused: self.refused.clone(),
+        };
         let offer = SdpOffer::from_sdp_string(offer).map_err(invalid)?;
         let mut rtc = Rtc::builder()
             .set_ice_lite(true)
@@ -194,12 +269,12 @@ impl Sender {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
-        let (restarts, inbox) = mpsc::channel();
+        let (signals, inbox) = mpsc::channel();
         let id = self.sessions.fetch_add(1, Ordering::Relaxed) + 1;
         let current = Current {
             id,
             stop: stop.clone(),
-            restarts,
+            signals,
         };
         if let Some(previous) = self.current.lock().unwrap().replace(current) {
             previous.stop.store(true, Ordering::Relaxed);
@@ -207,7 +282,7 @@ impl Sender {
         let video = self.video.clone();
         std::thread::Builder::new()
             .name("sender-session".into())
-            .spawn(move || run(rtc, socket, local, &video, &stop, &inbox, credentials))?;
+            .spawn(move || run(rtc, socket, local, &video, &stop, &inbox, viewer))?;
         Ok((id, answer.to_sdp_string()))
     }
 
@@ -221,19 +296,25 @@ impl Sender {
     /// late restart from a viewer that has since reconnected cannot reach its new session.
     fn restart_session(&self, id: Option<u64>, offer: &str) -> io::Result<String> {
         let (reply, answer) = mpsc::channel();
+        self.signal(id, Signal::Restart(offer.to_owned(), reply))?;
+        answer
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the session did not answer"))?
+    }
+
+    /// Hands `signal` to the running session if it is session `id`, or whichever runs without one.
+    fn signal(&self, id: Option<u64>, signal: Signal) -> io::Result<()> {
         let sent = self
             .current
             .lock()
             .unwrap()
             .as_ref()
             .filter(|c| id.is_none_or(|id| c.id == id))
-            .map(|c| c.restarts.send((offer.to_owned(), reply)));
-        if !matches!(sent, Some(Ok(()))) {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "no session is running"));
+            .map(|c| c.signals.send(signal));
+        match sent {
+            Some(Ok(())) => Ok(()),
+            _ => Err(io::Error::new(io::ErrorKind::NotFound, "no session is running")),
         }
-        answer
-            .recv_timeout(Duration::from_secs(2))
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the session did not answer"))?
     }
 
     /// Serves `POST /offer` with an SDP offer as the body and answers `201 Created` with the SDP
@@ -328,6 +409,16 @@ fn ufrags(sdp: &str) -> Vec<String> {
     ufrags
 }
 
+/// The addresses of an SDP's candidates.
+fn addresses(sdp: &str) -> Vec<SocketAddr> {
+    sdp.lines()
+        .filter_map(|line| line.trim().strip_prefix("a="))
+        .filter(|value| value.starts_with("candidate:"))
+        .filter_map(|value| Candidate::from_sdp_string(value).ok())
+        .map(|candidate| candidate.addr())
+        .collect()
+}
+
 fn invalid(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
 }
@@ -338,13 +429,18 @@ fn run(
     local: SocketAddr,
     video: &Video,
     stop: &AtomicBool,
-    restarts: &mpsc::Receiver<Restart>,
-    credentials: Vec<String>,
+    signals: &mpsc::Receiver<Signal>,
+    viewer: Viewer,
 ) {
     // Every offer's ICE credentials so far, and the answer to the latest. A retry of the latest
     // offer gets the same answer, and an earlier one is refused, since taking it would change
     // the credentials under a viewer that has moved on.
-    let mut seen = vec![credentials];
+    let Viewer {
+        ufrags: first,
+        mut admitted,
+        refused,
+    } = viewer;
+    let mut seen = vec![first];
     let mut last_answer = None::<String>;
     let interval = Duration::from_secs(1) / video.fps;
     let mut buf = vec![0u8; 2048];
@@ -352,11 +448,24 @@ fn run(
     let mut next_frame: Option<Instant> = None;
     let mut index = 0usize;
     let mut sent = 0u64;
+    let mut announced = None::<u16>;
     loop {
         if stop.load(Ordering::Relaxed) {
             rtc.disconnect();
         }
-        while let Ok((offer, reply)) = restarts.try_recv() {
+        while let Ok(signal) = signals.try_recv() {
+            let (offer, reply) = match signal {
+                Signal::Restart(offer, reply) => (offer, reply),
+                Signal::Candidate(address, ufrag) => {
+                    let current = seen.last().expect("the first offer's credentials");
+                    if let Some(admitted) = &mut admitted
+                        && ufrag.is_none_or(|ufrag| current.contains(&ufrag))
+                    {
+                        admitted.push(address);
+                    }
+                    continue;
+                }
+            };
             let credentials = ufrags(&offer);
             let answer = match (&last_answer, seen.iter().position(|c| *c == credentials)) {
                 (Some(answer), Some(i)) if i == seen.len() - 1 => Ok(answer.clone()),
@@ -366,6 +475,9 @@ fn run(
                     .and_then(|offer| rtc.sdp_api().accept_offer(offer).map_err(invalid))
                     .map(|answer| {
                         seen.push(credentials);
+                        if let Some(admitted) = &mut admitted {
+                            *admitted = addresses(&offer);
+                        }
                         let answer = answer.to_sdp_string();
                         last_answer = Some(answer.clone());
                         answer
@@ -404,12 +516,24 @@ fn run(
             && now >= due
         {
             let frame = &video.frames[index % video.frames.len()];
-            if let Some(writer) = rtc.writer(mid) {
+            if frame.new_stream {
+                let mut api = rtc.direct_api();
+                let (ssrc, rtx) = (api.new_ssrc(), api.new_ssrc());
+                api.reset_stream_tx(mid, None, ssrc, Some(rtx));
+                announced = None;
+            }
+            if let Some(mut writer) = rtc.writer(mid) {
                 let pt = writer
                     .payload_params()
                     .find(|p| p.spec().codec == Codec::H264)
                     .map(|p| p.pt());
                 if let Some(pt) = pt {
+                    if let Some(degrees) = frame.rotation
+                        && (frame.keyframe || announced != Some(degrees))
+                    {
+                        writer = writer.video_orientation(VideoOrientation::from((degrees / 90) as u8));
+                    }
+                    announced = frame.rotation;
                     let time = MediaTime::from_90khz(sent * 90_000 / video.fps as u64);
                     let _ = writer.write(pt, now, time, frame.data.clone());
                 }
@@ -427,6 +551,9 @@ fn run(
         let timeout = wake.saturating_duration_since(now).max(Duration::from_millis(1));
         let _ = socket.set_read_timeout(Some(timeout));
         match socket.recv_from(&mut buf) {
+            Ok((_, source)) if admitted.as_ref().is_some_and(|a| !a.contains(&source)) => {
+                refused.fetch_add(1, Ordering::Relaxed);
+            }
             Ok((n, source)) => {
                 if let Ok(receive) = Receive::new(Protocol::Udp, source, local, &buf[..n]) {
                     let _ = rtc.handle_input(Input::Receive(Instant::now(), receive));
