@@ -8,7 +8,12 @@ use rork_stream_dev_server::{Sender, Video};
 
 enum Seen {
     State(State),
-    Frame { index: u8, keyframe: bool, len: usize },
+    Frame {
+        index: u8,
+        keyframe: bool,
+        len: usize,
+        rotation: u16,
+    },
     Open(usize),
     Data(usize, Vec<u8>),
 }
@@ -24,6 +29,7 @@ impl Handler for Collect {
             index: frame.data[6],
             keyframe: frame.keyframe,
             len: frame.data.len(),
+            rotation: frame.rotation,
         });
     }
     fn channel_open(&mut self, index: usize) {
@@ -65,7 +71,9 @@ fn receives_video_and_echoes_input() {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Seen::State(State::Connected)) => connected = true,
             Ok(Seen::State(_)) => {}
-            Ok(Seen::Frame { index, keyframe, len }) => {
+            Ok(Seen::Frame {
+                index, keyframe, len, ..
+            }) => {
                 first_frame.get_or_insert_with(|| started.elapsed());
                 assert_eq!(len, frame_size + 7, "frame {index} arrived whole");
                 frames.push((index, keyframe));
@@ -142,4 +150,44 @@ fn a_sender_known_only_by_trickled_candidates_streams() {
         stream_with_trickled_candidates(false) >= 30,
         "candidates added while running"
     );
+}
+
+/// Turns the picture while streaming. The sender gives the rotation only on key frames and on the
+/// frame where it changes, so the 40 frames in a row that must follow each change are mostly
+/// frames without it.
+#[test]
+fn frames_carry_the_rotation_the_sender_last_gave() {
+    let sender = Sender::new(Video::synthetic(120, 30, 20_000, 60), [127, 0, 0, 1].into());
+    let session = Session::new(Config {
+        interfaces: Interfaces::Loopback,
+        relay_only: false,
+    });
+    session.add_video().unwrap();
+    let offer = session.create_offer().unwrap();
+    session.apply_answer(&sender.answer(&offer).unwrap()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    session.start(Box::new(Collect(tx))).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut previous = 0;
+    for degrees in [0, 90, 270, 0] {
+        sender.set_rotation(degrees);
+        let mut rotations = Vec::new();
+        while Instant::now() < deadline && rotations.iter().rev().take_while(|r| **r == degrees).count() < 40 {
+            if let Ok(Seen::Frame { rotation, .. }) = rx.recv_timeout(Duration::from_millis(100)) {
+                rotations.push(rotation);
+            }
+        }
+        let turned = rotations.iter().position(|r| *r == degrees).unwrap_or(rotations.len());
+        assert!(
+            rotations[..turned].iter().all(|r| *r == previous),
+            "frames before the turn to {degrees} keep {previous}: {rotations:?}"
+        );
+        assert!(
+            rotations.len() - turned >= 40 && rotations[turned..].iter().all(|r| *r == degrees),
+            "every frame after the turn to {degrees} keeps it: {rotations:?}"
+        );
+        previous = degrees;
+    }
+    session.stop();
 }

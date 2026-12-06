@@ -52,9 +52,11 @@ pub struct RorkStreamCallbacks {
     pub context: *mut c_void,
     /// The session moved to a `RORK_STREAM_STATE_*` state.
     pub on_state: Option<extern "C" fn(context: *mut c_void, state: i32)>,
-    /// A complete H.264 access unit in Annex B form arrived.
-    pub on_video:
-        Option<extern "C" fn(context: *mut c_void, data: *const u8, len: usize, rtp_time: u64, keyframe: bool)>,
+    /// A complete H.264 access unit in Annex B form arrived, with the clockwise turn in degrees
+    /// that shows it upright.
+    pub on_video: Option<
+        extern "C" fn(context: *mut c_void, data: *const u8, len: usize, rtp_time: u64, keyframe: bool, rotation: i32),
+    >,
     /// The data channel at `channel` opened.
     pub on_channel_open: Option<extern "C" fn(context: *mut c_void, channel: i32)>,
     /// The data channel at `channel` closed.
@@ -100,6 +102,7 @@ impl Handler for CallbackHandler {
                 frame.data.len(),
                 frame.rtp_time,
                 frame.keyframe,
+                i32::from(frame.rotation),
             );
         }
     }

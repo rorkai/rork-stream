@@ -3,12 +3,14 @@
 //! It answers an offer as an ICE-lite peer (RFC 8445 section 2.5) with one host candidate,
 //! sends a looped H.264 file or synthetic access units at a fixed frame rate, jumps to the next
 //! key frame when the receiver asks for one, and echoes every data channel message back on the
-//! channel it came from. One viewer at a time: a new offer ends the previous session, and an
-//! offer that restarts ICE goes to the running one.
+//! channel it came from. It can mark the video as turned with the video orientation header
+//! extension, as a phone's camera or a simulated device does when it rotates. One viewer at a
+//! time: a new offer ends the previous session, and an offer that restarts ICE goes to the
+//! running one.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -17,6 +19,7 @@ use str0m::config::DtlsVersion;
 use str0m::format::Codec;
 use str0m::media::{Direction, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
+use str0m::rtp::VideoOrientation;
 use str0m::{Candidate, Event, Input, Output, Rtc};
 
 /// One access unit in Annex B form.
@@ -121,9 +124,16 @@ fn nal_units(stream: &[u8]) -> Vec<&[u8]> {
 /// The largest offer the sender reads. A browser's offer with a few media sections is under 10 KB.
 const MAX_OFFER_BYTES: usize = 64 * 1024;
 
+/// The frames every session sends, and the clockwise turn in degrees that receivers are told
+/// shows them upright.
+struct Source {
+    video: Video,
+    rotation: AtomicU16,
+}
+
 /// Answers offers and runs one session at a time.
 pub struct Sender {
-    video: Arc<Video>,
+    source: Arc<Source>,
     ip: IpAddr,
     current: Mutex<Option<Current>>,
     sessions: AtomicU64,
@@ -143,7 +153,10 @@ impl Sender {
     /// A sender whose sessions bind and advertise `ip`.
     pub fn new(video: Video, ip: IpAddr) -> Arc<Sender> {
         Arc::new(Sender {
-            video: Arc::new(video),
+            source: Arc::new(Source {
+                video,
+                rotation: AtomicU16::new(0),
+            }),
             ip,
             current: Mutex::new(None),
             // Numbering from the clock keeps a session URL from an earlier run of the server
@@ -154,6 +167,22 @@ impl Sender {
                     .map_or(0, |d| d.as_secs() << 20),
             ),
         })
+    }
+
+    /// Tells receivers to turn the picture `degrees` clockwise to show it upright, from the next
+    /// frame on, in this session and later ones. The sender sends the value on key frames and
+    /// on the frame where it changes, as 3GPP TS 26.114 section 7.4.5 asks, so a receiver has to
+    /// remember it in between.
+    ///
+    /// # Panics
+    ///
+    /// If `degrees` is not 0, 90, 180 or 270.
+    pub fn set_rotation(&self, degrees: u16) {
+        assert!(
+            degrees.is_multiple_of(90) && degrees < 360,
+            "a rotation is 0, 90, 180 or 270 degrees"
+        );
+        self.source.rotation.store(degrees, Ordering::Relaxed);
     }
 
     /// Answers `offer`, ends the previous session and starts a new one on its own thread.
@@ -188,10 +217,10 @@ impl Sender {
         if let Some(previous) = self.current.lock().unwrap().replace(current) {
             previous.stop.store(true, Ordering::Relaxed);
         }
-        let video = self.video.clone();
+        let source = self.source.clone();
         std::thread::Builder::new()
             .name("sender-session".into())
-            .spawn(move || run(rtc, socket, local, &video, &stop, &inbox, credentials))?;
+            .spawn(move || run(rtc, socket, local, &source, &stop, &inbox, credentials))?;
         Ok((id, answer.to_sdp_string()))
     }
 
@@ -320,7 +349,7 @@ fn run(
     mut rtc: Rtc,
     socket: UdpSocket,
     local: SocketAddr,
-    video: &Video,
+    source: &Source,
     stop: &AtomicBool,
     restarts: &mpsc::Receiver<Restart>,
     credentials: Vec<String>,
@@ -330,12 +359,14 @@ fn run(
     // the credentials under a viewer that has moved on.
     let mut seen = vec![credentials];
     let mut last_answer = None::<String>;
+    let video = &source.video;
     let interval = Duration::from_secs(1) / video.fps;
     let mut buf = vec![0u8; 2048];
     let mut mid: Option<Mid> = None;
     let mut next_frame: Option<Instant> = None;
     let mut index = 0usize;
     let mut sent = 0u64;
+    let mut announced = None::<u16>;
     loop {
         if stop.load(Ordering::Relaxed) {
             rtc.disconnect();
@@ -388,12 +419,17 @@ fn run(
             && now >= due
         {
             let frame = &video.frames[index % video.frames.len()];
-            if let Some(writer) = rtc.writer(mid) {
+            if let Some(mut writer) = rtc.writer(mid) {
                 let pt = writer
                     .payload_params()
                     .find(|p| p.spec().codec == Codec::H264)
                     .map(|p| p.pt());
                 if let Some(pt) = pt {
+                    let degrees = source.rotation.load(Ordering::Relaxed);
+                    if frame.keyframe || announced != Some(degrees) {
+                        writer = writer.video_orientation(VideoOrientation::from((degrees / 90) as u8));
+                        announced = Some(degrees);
+                    }
                     let time = MediaTime::from_90khz(sent * 90_000 / video.fps as u64);
                     let _ = writer.write(pt, now, time, frame.data.clone());
                 }

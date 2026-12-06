@@ -21,6 +21,9 @@ public final class H264Decoder: @unchecked Sendable {
         public let sampleBuffer: CMSampleBuffer
         /// The time from handing the access unit to VideoToolbox to getting the picture back.
         public let decodeDuration: Duration
+        /// The access unit's ``AccessUnit/rotation``, the clockwise turn in degrees that shows
+        /// the picture upright.
+        public let rotation: Int
     }
 
     /// How many access units may wait for decoding before the decoder skips to a key frame.
@@ -124,6 +127,7 @@ public final class H264Decoder: @unchecked Sendable {
         }
         let started = ContinuousClock.now
         let output = output
+        let rotation = unit.rotation
         VTDecompressionSessionDecodeFrame(
             session,
             sampleBuffer: sample,
@@ -135,7 +139,7 @@ public final class H264Decoder: @unchecked Sendable {
             else {
                 return
             }
-            output(Frame(sampleBuffer: frame, decodeDuration: ContinuousClock.now - started))
+            output(Frame(sampleBuffer: frame, decodeDuration: ContinuousClock.now - started, rotation: rotation))
         }
     }
 

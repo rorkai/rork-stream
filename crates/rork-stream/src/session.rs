@@ -16,6 +16,7 @@ use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::config::DtlsVersion;
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
+use str0m::rtp::VideoOrientation;
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 use crate::nat64::Prefix;
@@ -110,6 +111,11 @@ pub struct VideoFrame<'a> {
     pub rtp_time: u64,
     /// Whether the access unit holds an IDR picture.
     pub keyframe: bool,
+    /// How far to turn the picture clockwise to show it upright, as 0, 90, 180 or 270 degrees.
+    /// It comes from the sender's video orientation header extension (3GPP TS 26.114 section
+    /// 7.4.5). A sender need not repeat it on every frame, so this is the last value it gave,
+    /// and 0 until it gives one.
+    pub rotation: u16,
 }
 
 /// Receives what a running session produces. Every call comes from the session's thread.
@@ -610,6 +616,7 @@ struct Loop {
     channels: Vec<ChannelId>,
     awaiting_keyframe: bool,
     last_keyframe_request: Option<Instant>,
+    rotation: u16,
     state: Option<State>,
     dtls_connected: bool,
     // The NAT64 prefixes found on this network, and whether a lookup for them has started.
@@ -657,6 +664,7 @@ impl Loop {
             channels: setup.channels,
             awaiting_keyframe: true,
             last_keyframe_request: None,
+            rotation: 0,
             state: None,
             dtls_connected: false,
             nat64: Vec::new(),
@@ -1092,6 +1100,9 @@ impl Loop {
             }
             Event::MediaData(data) if Some(data.mid) == self.video => {
                 self.arrived_over(handler);
+                if let Some(orientation) = data.ext_vals.video_orientation {
+                    self.rotation = clockwise_degrees(orientation);
+                }
                 let keyframe = data.is_keyframe();
                 if !data.contiguous {
                     self.awaiting_keyframe = true;
@@ -1107,6 +1118,7 @@ impl Loop {
                     data: &data.data,
                     rtp_time: data.time.numer(),
                     keyframe,
+                    rotation: self.rotation,
                 });
             }
             Event::ChannelOpen(id, _) => {
@@ -1261,6 +1273,13 @@ fn routable(address: SocketAddr) -> bool {
 /// expects them.
 fn relayed_address(relay: &Relay) -> SocketAddr {
     relay.relayed.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)))
+}
+
+/// The clockwise turn that shows a picture upright. The two rotation bits of the video
+/// orientation count quarter turns counterclockwise of the picture as sent, which the receiver
+/// undoes clockwise (3GPP TS 26.114 section 7.4.5). str0m keeps those bits as the enum's value.
+fn clockwise_degrees(orientation: VideoOrientation) -> u16 {
+    u16::from(orientation as u8) * 90
 }
 
 /// Whether an access unit's first IDR slice starts at macroblock 0, so the picture is whole from

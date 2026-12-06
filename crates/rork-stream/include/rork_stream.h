@@ -43,7 +43,9 @@ typedef struct RorkStreamSession RorkStreamSession;
 typedef struct RorkStreamCallbacks {
     void *context;
     void (*on_state)(void *context, int32_t state);
-    void (*on_video)(void *context, const uint8_t *data, size_t len, uint64_t rtp_time, bool keyframe);
+    // rotation is the clockwise turn in degrees, 0, 90, 180 or 270, that shows the picture upright.
+    void (*on_video)(void *context, const uint8_t *data, size_t len, uint64_t rtp_time, bool keyframe,
+                     int32_t rotation);
     void (*on_channel_open)(void *context, int32_t channel);
     void (*on_channel_close)(void *context, int32_t channel);
     void (*on_channel_data)(void *context, int32_t channel, const uint8_t *data, size_t len, bool binary);

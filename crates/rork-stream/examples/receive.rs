@@ -18,7 +18,7 @@ use rork_stream::{Config, Handler, IceServer, Interfaces, Path, Session, State, 
 enum Seen {
     State(State),
     Path(Path),
-    Frame,
+    Frame { rotation: u16 },
 }
 
 struct Report(mpsc::Sender<(Instant, Seen)>);
@@ -27,8 +27,9 @@ impl Handler for Report {
     fn state(&mut self, state: State) {
         let _ = self.0.send((Instant::now(), Seen::State(state)));
     }
-    fn video(&mut self, _frame: VideoFrame<'_>) {
-        let _ = self.0.send((Instant::now(), Seen::Frame));
+    fn video(&mut self, frame: VideoFrame<'_>) {
+        let rotation = frame.rotation;
+        let _ = self.0.send((Instant::now(), Seen::Frame { rotation }));
     }
     fn channel_open(&mut self, _index: usize) {}
     fn channel_close(&mut self, _index: usize) {}
@@ -92,6 +93,7 @@ fn main() {
     let end = started + Duration::from_secs(seconds);
     let (mut frames, mut first_frame, mut last_frame) = (0u32, None, None::<Instant>);
     let mut longest_gap = Duration::ZERO;
+    let mut rotation = None;
     let mut addresses = host_addresses();
     let mut restart_due = None;
     while Instant::now() < end {
@@ -104,7 +106,10 @@ fn main() {
                 }
             }
             Ok((at, Seen::Path(path))) => println!("{:8.1} ms  path {path:?}", ms(at)),
-            Ok((at, Seen::Frame)) => {
+            Ok((at, Seen::Frame { rotation: degrees })) => {
+                if rotation.replace(degrees) != Some(degrees) {
+                    println!("{:8.1} ms  rotation {degrees}", ms(at));
+                }
                 frames += 1;
                 first_frame.get_or_insert(at);
                 if let Some(last) = last_frame {

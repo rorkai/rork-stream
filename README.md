@@ -94,6 +94,12 @@ After a gap in the RTP sequence, the session holds frames back until the next ke
 sends a picture loss indication (RFC 4585) at most every 300 ms. So every access unit it hands
 over decodes.
 
+A sender whose picture turns, as a phone's camera or a simulated device does when it rotates,
+can keep sending frames of the same shape and say how to turn them in the video orientation
+header extension (3GPP TS 26.114 section 7.4.5). Each `VideoFrame` carries that as `rotation`,
+the clockwise turn in degrees that shows the picture upright. Senders give it on key frames and
+when it changes, so the session keeps the last value for the frames in between.
+
 ## Use from Swift
 
 Add the package to `Package.swift`, or by its URL in Xcode, and depend on the `RorkStream`
@@ -121,6 +127,9 @@ display. Enqueue that buffer on a `StreamVideoView`, which is backed by an
 `AVSampleBufferDisplayLayer`. When decoding falls more than eight frames behind, the decoder
 drops frames up to the next key frame and calls its `keyframeNeeded` closure, which can call
 `requestKeyframe()` on the session.
+
+`AccessUnit` and the decoder's `Frame` carry the sender's `rotation`. `StreamVideoView` shows a
+frame as it is, so an app that receives turned pictures applies the rotation itself.
 
 The package needs iOS 17 and runs on devices and Apple silicon simulators. It carries a privacy
 manifest, `PrivacyInfo.xcprivacy`, that declares no tracking and no collected data.
@@ -160,9 +169,11 @@ cargo test
 
 `crates/rork-stream/tests/streaming.rs` connects the client to the dev server over
 127.0.0.1. It checks that 30 KB frames arrive whole and in order and that a data channel
-message comes back. `crates/rork-stream/tests/relay.rs` runs a TURN server in the test process
-and checks that a relay-only session streams through it, that the direct path wins the race when
-it works, and that a relay-only session fails when its relay is unreachable.
+message comes back. It also turns the picture while streaming and checks that every frame after
+each turn reports it, including the frames that do not carry the extension.
+`crates/rork-stream/tests/relay.rs` runs a TURN server in the test process and checks that a
+relay-only session streams through it, that the direct path wins the race when it works, and
+that a relay-only session fails when its relay is unreachable.
 
 `scripts/net-lab/turn.sh` runs the receiver through [coturn](https://github.com/coturn/coturn)
 in Docker, with the sender's address unreachable and with all UDP blocked, and prints the path,
@@ -185,7 +196,8 @@ cargo run --release -p rork-stream-dev-server -- --fps 30 build/sample-30fps.h26
 
 `make-test-video.sh` renders a sample scene from `scripts/test-video`, a list that scrolls while
 two shapes cross it, as a 720×1566 portrait clip at 30 and 60 fps. An H.264 file carries no frame
-rate, so the dev server's `--fps` sets the pace and should match the clip.
+rate, so the dev server's `--fps` sets the pace and should match the clip. `--rotation 90`
+marks the video as turned, so a receiver shows it upright by turning it 90 degrees clockwise.
 
 In a second terminal, generate the demo project with [Tuist](https://tuist.dev), which
 [mise](https://mise.jdx.dev) installs at the version `demo/mise.toml` and `demo/mise.lock` pin, and open it:
