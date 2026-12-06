@@ -92,3 +92,54 @@ fn receives_video_and_echoes_input() {
     let _ = events;
     eprintln!("first frame after {:?}", first_frame.unwrap());
 }
+
+/// Streams from a sender whose answer names no candidate, so the session reaches it only through
+/// the candidates added afterwards, before `start` or once it runs.
+fn stream_with_trickled_candidates(before_start: bool) -> usize {
+    let sender = Sender::new(Video::synthetic(120, 30, 20_000, 60), [127, 0, 0, 1].into());
+    let session = Session::new(Config {
+        interfaces: Interfaces::Loopback,
+        relay_only: false,
+    });
+    session.add_video().unwrap();
+    let offer = session.create_offer().unwrap();
+    let answer = sender.answer(&offer).unwrap();
+    let (candidates, rest): (Vec<&str>, Vec<&str>) = answer.lines().partition(|l| l.starts_with("a=candidate:"));
+    assert!(!candidates.is_empty(), "the sender names a candidate");
+    session.apply_answer(&(rest.join("\r\n") + "\r\n")).unwrap();
+    let (tx, rx) = mpsc::channel();
+    if before_start {
+        for candidate in &candidates {
+            session.add_remote_candidate(candidate).unwrap();
+        }
+    }
+    session.start(Box::new(Collect(tx))).unwrap();
+    if !before_start {
+        for candidate in &candidates {
+            session
+                .add_remote_candidate(candidate.trim_start_matches("a="))
+                .unwrap();
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut frames = 0;
+    while Instant::now() < deadline && frames < 30 {
+        if let Ok(Seen::Frame { .. }) = rx.recv_timeout(Duration::from_millis(100)) {
+            frames += 1;
+        }
+    }
+    session.stop();
+    frames
+}
+
+#[test]
+fn a_sender_known_only_by_trickled_candidates_streams() {
+    assert!(
+        stream_with_trickled_candidates(true) >= 30,
+        "candidates added before the start"
+    );
+    assert!(
+        stream_with_trickled_candidates(false) >= 30,
+        "candidates added while running"
+    );
+}

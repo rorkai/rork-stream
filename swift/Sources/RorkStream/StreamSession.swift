@@ -124,7 +124,8 @@ public final class StreamSession: @unchecked Sendable {
         return Channel(index: index)
     }
 
-    /// Binds the sockets and returns the complete offer, host candidates included.
+    /// Binds the sockets and returns the offer with the host candidates. Relayed candidates come
+    /// after the start, through the delegate's `session(_:didGather:)`.
     ///
     /// - Returns: The SDP offer.
     /// - Throws: ``Failure`` when no local address works or the session already offered.
@@ -166,6 +167,17 @@ public final class StreamSession: @unchecked Sendable {
         try call { rork_stream_session_apply_answer(handle, sdp) }
     }
 
+    /// Adds a candidate the peer trickled, at any time after the offer, before or after
+    /// ``start(delegate:)``.
+    ///
+    /// - Parameter candidate: The candidate's `a=candidate` line, or the line's value as an
+    ///   `RTCIceCandidate`'s `candidate` holds it.
+    /// - Throws: ``Failure`` when the candidate does not parse, before the offer, or after the
+    ///   session stopped.
+    public func addRemoteCandidate(_ candidate: String) throws {
+        try call { rork_stream_session_add_remote_candidate(handle, candidate) }
+    }
+
     /// Starts the session. The delegate is held strongly until the session's thread is done with it.
     ///
     /// - Parameter delegate: The receiver of state changes, video and channel messages.
@@ -205,6 +217,11 @@ public final class StreamSession: @unchecked Sendable {
             let box = Unmanaged<CallbackBox>.fromOpaque(context!).takeUnretainedValue()
             guard let session = box.session, let path = Path(rawValue: path) else { return }
             box.delegate.session(session, didChange: path)
+        }
+        callbacks.on_local_candidate = { context, candidate in
+            let box = Unmanaged<CallbackBox>.fromOpaque(context!).takeUnretainedValue()
+            guard let session = box.session, let candidate else { return }
+            box.delegate.session(session, didGather: String(cString: candidate))
         }
         callbacks.on_release = { context in
             Unmanaged<CallbackBox>.fromOpaque(context!).release()
@@ -328,11 +345,26 @@ public protocol StreamSessionDelegate: AnyObject, Sendable {
     ///   - session: The session.
     ///   - path: The path media now takes.
     func session(_ session: StreamSession, didChange path: StreamSession.Path)
+
+    /// The session gathered a candidate that no offer carries, a relayed one or a host one bound
+    /// at an ICE restart, for signaling that trickles candidates to the peer.
+    ///
+    /// It belongs to the bundled transport, whose first media section is the offer's first. A
+    /// peer that answers checks from any address, as an ICE lite one does, does not need it.
+    ///
+    /// - Parameters:
+    ///   - session: The session.
+    ///   - candidate: The value of the candidate's `a=candidate` line, as an `RTCIceCandidate`'s
+    ///     `candidate` holds it.
+    func session(_ session: StreamSession, didGather candidate: String)
 }
 
 public extension StreamSessionDelegate {
     /// Ignores the path, for a delegate that does not show it.
     func session(_: StreamSession, didChange _: StreamSession.Path) {}
+
+    /// Ignores the candidate, for a peer that learns candidates from its checks.
+    func session(_: StreamSession, didGather _: String) {}
 }
 
 private final class CallbackBox {

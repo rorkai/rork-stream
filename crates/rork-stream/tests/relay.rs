@@ -20,6 +20,7 @@ enum Seen {
     State(State),
     Path(Path),
     Frame,
+    Candidate(String),
 }
 
 struct Collect(mpsc::Sender<Seen>);
@@ -36,6 +37,9 @@ impl Handler for Collect {
     fn channel_data(&mut self, _: usize, _: &[u8], _: bool) {}
     fn path(&mut self, path: Path) {
         let _ = self.0.send(Seen::Path(path));
+    }
+    fn local_candidate(&mut self, candidate: &str) {
+        let _ = self.0.send(Seen::Candidate(candidate.to_owned()));
     }
 }
 
@@ -166,7 +170,7 @@ fn stream_through(url: &str, relay_only: bool) -> (Vec<Path>, usize) {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Seen::Path(path)) => paths.push(path),
             Ok(Seen::Frame) => frames += 1,
-            Ok(Seen::State(_)) | Err(_) => {}
+            Ok(Seen::State(_) | Seen::Candidate(_)) | Err(_) => {}
         }
     }
     session.stop();
@@ -278,7 +282,7 @@ fn an_ice_restart_moves_a_running_session_onto_the_relay() {
                 }
                 Ok(Seen::Frame) if paths.last() == Some(&path) => seen += 1,
                 Ok(Seen::Frame) => {}
-                Ok(Seen::State(_)) | Err(_) => {}
+                Ok(Seen::State(_) | Seen::Candidate(_)) | Err(_) => {}
             }
         }
         seen
@@ -293,4 +297,58 @@ fn an_ice_restart_moves_a_running_session_onto_the_relay() {
     assert_eq!(take(Path::Relay(RelayTransport::Udp), 30), 30);
     session.stop();
     assert_eq!(paths, [Path::Direct, Path::Relay(RelayTransport::Udp)]);
+}
+
+#[test]
+fn candidates_missing_from_the_offers_are_reported() {
+    let relay = Relay::start();
+    let sender = Sender::new(Video::synthetic(120, 30, 20_000, 60), [127, 0, 0, 1].into());
+    let session = Session::new(Config {
+        interfaces: Interfaces::Loopback,
+        relay_only: false,
+    });
+    session.add_ice_server(IceServer {
+        url: format!("turn:{}", relay.address),
+        username: Some("user".into()),
+        credential: Some("password".into()),
+    });
+    session.add_video().unwrap();
+    let offer = session.create_offer().unwrap();
+    session.apply_answer(&sender.answer(&offer).unwrap()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    session.start(Box::new(Collect(tx))).unwrap();
+
+    // Collects the candidates reported until those wanted came or ten seconds passed.
+    let gather = |wanted: &[&str]| {
+        let (deadline, mut seen) = (Instant::now() + Duration::from_secs(10), Vec::<String>::new());
+        while Instant::now() < deadline && !wanted.iter().all(|kind| seen.iter().any(|c| c.contains(kind))) {
+            if let Ok(Seen::Candidate(candidate)) = rx.recv_timeout(Duration::from_millis(100)) {
+                seen.push(candidate);
+            }
+        }
+        seen
+    };
+    let first = gather(&[" typ relay"]);
+    assert_eq!(
+        first.len(),
+        1,
+        "only the relayed candidate is missing from the offer: {first:?}"
+    );
+    assert!(first[0].starts_with("candidate:"), "{first:?}");
+    assert!(!offer.contains(" typ relay"));
+
+    let restart = session.restart_ice(false).unwrap();
+    session.apply_answer(&sender.restart(&restart).unwrap()).unwrap();
+    let after = gather(&[" typ host", " typ relay"]);
+    session.stop();
+    assert!(
+        after
+            .iter()
+            .any(|c| c.contains(" 127.0.0.1 ") && c.contains(" typ host")),
+        "{after:?}"
+    );
+    assert!(
+        after.iter().any(|c| c.contains(" typ relay") && *c != first[0]),
+        "{after:?}"
+    );
 }

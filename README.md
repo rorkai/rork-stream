@@ -64,20 +64,24 @@ session.add_ice_server(IceServer {
 });
 ```
 
-Relayed candidates are not in the offer. The sender learns them from the checks that arrive from
-them, which suits a sender that answers checks rather than sends its own, such as an ICE lite one.
+Relayed candidates are not in the offer. The handler's `local_candidate` reports each one once
+it is allocated, as the value of its `a=candidate` line, for signaling that trickles candidates
+(RFC 8838). A sender that answers checks rather than sends its own, such as an ICE lite one,
+learns them from the checks that arrive and can do without. Candidates the sender trickles go to
+`add_remote_candidate`, before or after `start`.
 
 On an IPv6-only network with NAT64, the session finds the network's prefix by looking up
-`ipv4only.arpa` (RFC 7050) and adds an IPv6 address under it for each IPv4 UDP candidate in the
-answer (RFC 6052), so the direct path works through the NAT64. A TURN server named by an IPv4
-address, or by a name without an IPv6 one, gets the same treatment.
+`ipv4only.arpa` (RFC 7050) and adds an IPv6 address under it for each IPv4 UDP candidate of the
+sender, in the answer or trickled (RFC 6052), so the direct path works through the NAT64. A TURN
+server named by an IPv4 address, or by a name without an IPv6 one, gets the same treatment.
 
 When the network changes or the path fails, `restart_ice` returns an offer that restarts ICE
 (RFC 8445 section 9), which the caller sends to the sender, and `apply_answer` takes its answer.
 Media keeps flowing on the old path until then. The session then binds sockets on the addresses
 the host has at that moment and starts allocating again on the TURN servers it was started
-with, and the new pairs are checked as the allocations come in. `apply_answer` returns before
-any of that succeeds, so a relay-only session whose TURN servers stay unreachable ends with
+with, and the new pairs are checked as the allocations come in. The restart offer carries no
+candidates, so `local_candidate` reports the new host and relayed ones. `apply_answer` returns
+before any of that succeeds, so a relay-only session whose TURN servers stay unreachable ends with
 `Failed`, and the caller opens a new one. Noticing the change is the caller's, such as through
 `NWPathMonitor` on Apple platforms, because so is signaling. `restart_ice(true)` reconnects
 through the relays alone. Calling `restart_ice`
@@ -248,5 +252,4 @@ at the time.
   that answers checks learns the client's public address from them anyway.
 - **IPv6 relayed addresses.** A relay allocates an IPv4 address, which reaches senders with IPv4
   candidates only.
-- **Trickle ICE.**
 - **Audio playback.** Audio packets are received and dropped.

@@ -64,6 +64,9 @@ pub struct RorkStreamCallbacks {
         Option<extern "C" fn(context: *mut c_void, channel: i32, data: *const u8, len: usize, binary: bool)>,
     /// Media started to arrive over a `RORK_STREAM_PATH_*` path, at first and after each change.
     pub on_path: Option<extern "C" fn(context: *mut c_void, path: i32)>,
+    /// The session gathered a candidate that no offer carries, given as the NUL-terminated value
+    /// of its `a=candidate` line, for signaling that trickles it to the peer.
+    pub on_local_candidate: Option<extern "C" fn(context: *mut c_void, candidate: *const c_char)>,
     /// The session will not use `context` again. Called exactly once, last, after the start
     /// call, also when starting fails.
     pub on_release: Option<extern "C" fn(context: *mut c_void)>,
@@ -128,6 +131,12 @@ impl Handler for CallbackHandler {
                 Path::Relay(RelayTransport::Tls) => RORK_STREAM_PATH_RELAY_TLS,
             };
             f(self.0.context, path);
+        }
+    }
+
+    fn local_candidate(&mut self, candidate: &str) {
+        if let (Some(f), Ok(candidate)) = (self.0.on_local_candidate, CString::new(candidate)) {
+            f(self.0.context, candidate.as_ptr());
         }
     }
 }
@@ -369,6 +378,25 @@ pub unsafe extern "C" fn rork_stream_session_apply_answer(
         return RORK_STREAM_ERR_ARGUMENT;
     };
     s.result(s.session.apply_answer(sdp))
+}
+
+/// Adds a candidate the peer trickled, given as its `a=candidate` line or the line's value, at
+/// any time after the offer.
+///
+/// # Safety
+/// `session` is a live session and `candidate` is NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rork_stream_session_add_remote_candidate(
+    session: *const RorkStreamSession,
+    candidate: *const c_char,
+) -> i32 {
+    let Some(s) = (unsafe { self::session(session) }) else {
+        return RORK_STREAM_ERR_ARGUMENT;
+    };
+    let Some(candidate) = (unsafe { text(candidate) }) else {
+        return RORK_STREAM_ERR_ARGUMENT;
+    };
+    s.result(s.session.add_remote_candidate(candidate))
 }
 
 /// Starts the session's thread, which makes the callbacks until the session stops.
