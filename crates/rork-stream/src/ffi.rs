@@ -65,8 +65,9 @@ pub struct RorkStreamCallbacks {
     /// Media started to arrive over a `RORK_STREAM_PATH_*` path, at first and after each change.
     pub on_path: Option<extern "C" fn(context: *mut c_void, path: i32)>,
     /// The session gathered a candidate that no offer carries, given as the NUL-terminated value
-    /// of its `a=candidate` line, for signaling that trickles it to the peer.
-    pub on_local_candidate: Option<extern "C" fn(context: *mut c_void, candidate: *const c_char)>,
+    /// of its `a=candidate` line and the mid of the bundled transport's media section, for
+    /// signaling that trickles it to the peer.
+    pub on_local_candidate: Option<extern "C" fn(context: *mut c_void, candidate: *const c_char, mid: *const c_char)>,
     /// The session will not use `context` again. Called exactly once, last, after the start
     /// call, also when starting fails.
     pub on_release: Option<extern "C" fn(context: *mut c_void)>,
@@ -134,9 +135,11 @@ impl Handler for CallbackHandler {
         }
     }
 
-    fn local_candidate(&mut self, candidate: &str) {
-        if let (Some(f), Ok(candidate)) = (self.0.on_local_candidate, CString::new(candidate)) {
-            f(self.0.context, candidate.as_ptr());
+    fn local_candidate(&mut self, candidate: &str, mid: &str) {
+        if let (Some(f), Ok(candidate), Ok(mid)) =
+            (self.0.on_local_candidate, CString::new(candidate), CString::new(mid))
+        {
+            f(self.0.context, candidate.as_ptr(), mid.as_ptr());
         }
     }
 }
@@ -381,14 +384,18 @@ pub unsafe extern "C" fn rork_stream_session_apply_answer(
 }
 
 /// Adds a candidate the peer trickled, given as its `a=candidate` line or the line's value, at
-/// any time after the offer.
+/// any time after the offer. `ufrag` is the ICE username fragment of the answer it belongs to,
+/// or null when the line names it or it belongs to the answer the session waits for, or the
+/// latest one. An empty candidate ends the peer's candidates.
 ///
 /// # Safety
-/// `session` is a live session and `candidate` is NUL-terminated.
+/// `session` is a live session, `candidate` is NUL-terminated, and `ufrag` is null or
+/// NUL-terminated.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rork_stream_session_add_remote_candidate(
     session: *const RorkStreamSession,
     candidate: *const c_char,
+    ufrag: *const c_char,
 ) -> i32 {
     let Some(s) = (unsafe { self::session(session) }) else {
         return RORK_STREAM_ERR_ARGUMENT;
@@ -396,7 +403,15 @@ pub unsafe extern "C" fn rork_stream_session_add_remote_candidate(
     let Some(candidate) = (unsafe { text(candidate) }) else {
         return RORK_STREAM_ERR_ARGUMENT;
     };
-    s.result(s.session.add_remote_candidate(candidate))
+    let ufrag = if ufrag.is_null() {
+        None
+    } else {
+        let Some(ufrag) = (unsafe { text(ufrag) }) else {
+            return RORK_STREAM_ERR_ARGUMENT;
+        };
+        Some(ufrag)
+    };
+    s.result(s.session.add_remote_candidate(candidate, ufrag))
 }
 
 /// Starts the session's thread, which makes the callbacks until the session stops.

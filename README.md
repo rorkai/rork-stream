@@ -65,10 +65,13 @@ session.add_ice_server(IceServer {
 ```
 
 Relayed candidates are not in the offer. The handler's `local_candidate` reports each one once
-it is allocated, as the value of its `a=candidate` line, for signaling that trickles candidates
-(RFC 8838). A sender that answers checks rather than sends its own, such as an ICE lite one,
-learns them from the checks that arrive and can do without. Candidates the sender trickles go to
-`add_remote_candidate`, before or after `start`.
+it is allocated, as the value of its `a=candidate` line with the mid that the answer's `BUNDLE`
+group names first, for signaling that trickles candidates (RFC 8838). A sender that answers
+checks rather than sends its own, such as an ICE lite one, learns them from the checks that
+arrive and can do without. Candidates the sender trickles go to `add_remote_candidate` at any
+time after the offer, with the ICE username fragment of the answer they belong to when the
+signaling carries it. A candidate that comes before its answer waits for it, one left over from
+an answer that an ICE restart replaced is dropped, and an empty one ends the sender's candidates.
 
 On an IPv6-only network with NAT64, the session finds the network's prefix by looking up
 `ipv4only.arpa` (RFC 7050) and adds an IPv6 address under it for each IPv4 UDP candidate of the
@@ -162,7 +165,10 @@ cargo test
 127.0.0.1. It checks that 30 KB frames arrive whole and in order and that a data channel
 message comes back. `crates/rork-stream/tests/relay.rs` runs a TURN server in the test process
 and checks that a relay-only session streams through it, that the direct path wins the race when
-it works, and that a relay-only session fails when its relay is unreachable.
+it works, and that a relay-only session fails when its relay is unreachable. With
+`Sender::set_signaled_only` the dev server lets in packets only from candidates that signaling
+named, so a relay-only session reaches it only once the relayed candidate that `local_candidate`
+reported is passed to `Sender::add_remote_candidate`.
 
 `scripts/net-lab/turn.sh` runs the receiver through [coturn](https://github.com/coturn/coturn)
 in Docker, with the sender's address unreachable and with all UDP blocked, and prints the path,

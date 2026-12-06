@@ -5,8 +5,8 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 use mio::net::UdpSocket;
@@ -131,11 +131,12 @@ pub trait Handler: Send + 'static {
     }
     /// The session gathered a candidate that no offer carries, a relayed one or a host one bound
     /// at an ICE restart. `candidate` is the value of its `a=candidate` line (RFC 8839 section
-    /// 5.1), for signaling that trickles candidates to the peer (RFC 8838). It belongs to the
-    /// bundled transport, whose first media section is the offer's first. A peer that answers
-    /// checks from any address, as an ICE lite one does, does not need it.
-    fn local_candidate(&mut self, candidate: &str) {
-        let _ = candidate;
+    /// 5.1), for signaling that trickles candidates to the peer (RFC 8838), and names the ICE
+    /// username fragment of the offer it belongs to. `mid` is the media section of the bundled
+    /// transport, the first one the answer's `BUNDLE` group names (RFC 9143 section 7.2). A peer
+    /// that answers checks from any address, as an ICE lite one does, does not need it.
+    fn local_candidate(&mut self, candidate: &str, mid: &str) {
+        let _ = (candidate, mid);
     }
 }
 
@@ -181,8 +182,8 @@ enum Command {
         binary: bool,
     },
     RequestKeyframe,
-    /// The peer trickled a candidate, kept as an IPv4 one too when NAT64 may have to reach it.
-    Candidate(Candidate, Option<RemoteV4>),
+    /// The peer trickled a candidate.
+    Candidate(Trickled),
     Stop,
     /// A lookup of the TURN server at this index in the relay list finished. `generation`
     /// counts the ICE restarts before the lookup started, so a late one from an earlier network
@@ -225,13 +226,13 @@ struct Setup {
     // reaches only through NAT64.
     remote_v4: Vec<RemoteV4>,
     remote_ufrags: Vec<String>,
+    bundle_mid: String,
+    early: Vec<Trickled>,
     video: Option<Mid>,
     channels: Vec<ChannelId>,
 }
 
 struct Running {
-    // The session's thread, which must not wait on itself.
-    worker: std::thread::ThreadId,
     channel_count: usize,
     commands: mpsc::Sender<Command>,
     waker: Arc<Waker>,
@@ -252,6 +253,7 @@ pub struct Session {
     config: Config,
     ice_servers: Mutex<Vec<IceServer>>,
     step: Mutex<Step>,
+    worker: OnceLock<ThreadId>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -276,9 +278,12 @@ impl Session {
                 answered: false,
                 remote_v4: Vec::new(),
                 remote_ufrags: Vec::new(),
+                bundle_mid: String::new(),
+                early: Vec::new(),
                 video: None,
                 channels: Vec::new(),
             }))),
+            worker: OnceLock::new(),
             thread: Mutex::new(None),
         }
     }
@@ -410,29 +415,58 @@ impl Session {
             setup.answered = true;
             setup.remote_v4.extend(ipv4_candidates(sdp));
             setup.remote_ufrags = ice_ufrag(sdp).into_iter().collect();
+            setup.bundle_mid = bundle_mid(sdp).unwrap_or_default().to_owned();
+            let ufrag = setup.remote_ufrags.last().cloned();
+            for trickled in std::mem::take(&mut setup.early) {
+                if trickled.fits(ufrag.as_deref()) {
+                    setup.rtc.add_remote_candidate(trickled.candidate);
+                    setup.remote_v4.extend(trickled.v4);
+                }
+            }
             Ok(())
         })
     }
 
     /// Adds a candidate the peer trickled (RFC 8838), given as its `a=candidate` line or the
-    /// line's value, at any time after the offer, before or after `start`. str0m ignores a
-    /// candidate whose `ufrag` names other credentials than the answer's, such as one left
-    /// over from before an ICE restart. An IPv4 UDP candidate gets an IPv6 copy under the
-    /// network's NAT64 prefix, as one in the answer does.
-    pub fn add_remote_candidate(&self, candidate: &str) -> Result<(), Error> {
+    /// line's value, at any time after the offer, before or after `start`. An empty one, or
+    /// `end-of-candidates`, ends the peer's candidates and changes nothing.
+    ///
+    /// The candidate belongs to the answer whose ICE username fragment is `ufrag`, as an
+    /// `RTCIceCandidate`'s `usernameFragment` names it, or else the `ufrag` the line carries.
+    /// One that names neither belongs to the answer the session waits for, or to the latest one
+    /// when it waits for none. A candidate that comes before its answer is kept until the answer
+    /// is applied, and one whose answer an ICE restart replaced is dropped. An IPv4 UDP
+    /// candidate gets an IPv6 copy under the network's NAT64 prefix, as one in the answer does.
+    pub fn add_remote_candidate(&self, candidate: &str, ufrag: Option<&str>) -> Result<(), Error> {
         let line = candidate.trim();
         let value = line.strip_prefix("a=").unwrap_or(line);
-        let parsed = Candidate::from_sdp_string(value).map_err(|e| Error::Sdp(e.to_string()))?;
-        let v4 = RemoteV4::parse(value.strip_prefix("candidate:").unwrap_or(value));
+        if value.is_empty() || value == "end-of-candidates" {
+            return Ok(());
+        }
+        let mut parsed = Candidate::from_sdp_string(value).map_err(|e| Error::Sdp(e.to_string()))?;
+        if let Some(ufrag) = ufrag {
+            if parsed.ufrag().is_some_and(|own| own != ufrag) {
+                return Err(Error::Sdp("the candidate names another ufrag".into()));
+            }
+            parsed.set_ufrag(ufrag);
+        }
+        let trickled = Trickled {
+            candidate: parsed,
+            v4: RemoteV4::parse(value.strip_prefix("candidate:").unwrap_or(value)),
+        };
         if let Step::Setup(setup) = &mut *self.step.lock().unwrap() {
             if setup.pending.is_none() && !setup.answered {
                 return Err(Error::State("create the offer before adding the peer's candidates"));
             }
-            setup.rtc.add_remote_candidate(parsed);
-            setup.remote_v4.extend(v4);
+            if !setup.answered {
+                setup.early.push(trickled);
+            } else if trickled.fits(setup.remote_ufrags.last().map(String::as_str)) {
+                setup.rtc.add_remote_candidate(trickled.candidate);
+                setup.remote_v4.extend(trickled.v4);
+            }
             return Ok(());
         }
-        self.command(Command::Candidate(parsed, v4))
+        self.command(Command::Candidate(trickled))
     }
 
     /// Starts the thread that runs ICE, DTLS, SRTP and SCTP and calls `handler`.
@@ -466,8 +500,8 @@ impl Session {
                 io.look_up_nat64();
                 io.run(handler.as_mut());
             })?;
+        let _ = self.worker.set(thread.thread().id());
         *step = Step::Running(Running {
-            worker: thread.thread().id(),
             channel_count,
             commands,
             waker,
@@ -520,17 +554,20 @@ impl Session {
             let _ = running.commands.send(Command::Stop);
             let _ = running.waker.wake();
         }
-        // Holding the lock while joining makes a concurrent `stop` wait for the thread too.
-        let mut thread = self.thread.lock().unwrap();
-        if thread
-            .as_ref()
-            .is_some_and(|t| t.thread().id() == std::thread::current().id())
-        {
+        if self.on_worker() {
             return;
         }
+        // Holding the lock while joining makes a concurrent `stop` wait for the thread too.
+        let mut thread = self.thread.lock().unwrap();
         if let Some(thread) = thread.take() {
             let _ = thread.join();
         }
+    }
+
+    /// Whether the caller is the session's thread, in a handler method. `start` records the
+    /// thread before it lets go of the step's lock.
+    fn on_worker(&self) -> bool {
+        self.worker.get() == Some(&std::thread::current().id())
     }
 
     fn command(&self, command: Command) -> Result<(), Error> {
@@ -550,9 +587,7 @@ impl Session {
     fn ask<T>(&self, command: impl FnOnce(mpsc::Sender<Result<T, Error>>) -> Command) -> Result<T, Error> {
         // `start` holds the step's lock until the worker is recorded, so a handler that calls in
         // from the first callback waits here and is then recognized.
-        if let Step::Running(running) = &*self.step.lock().unwrap()
-            && running.worker == std::thread::current().id()
-        {
+        if matches!(*self.step.lock().unwrap(), Step::Running(_)) && self.on_worker() {
             return Err(Error::State("call this from outside the handler"));
         }
         let (reply, answer) = mpsc::channel();
@@ -591,6 +626,9 @@ struct Loop {
     remote_v4: Vec<RemoteV4>,
     // Every ICE username fragment the peer has used, which an answer to a restart must not reuse.
     remote_ufrags: Vec<String>,
+    bundle_mid: String,
+    // Candidates the peer trickled for a restart offer that has no answer yet.
+    later: Vec<Trickled>,
     // The relayed candidate each relay added, withdrawn from ICE when the relay fails.
     relayed: Vec<Option<Candidate>>,
     deliveries: VecDeque<(usize, Delivery)>,
@@ -645,6 +683,8 @@ impl Loop {
             rtc: setup.rtc,
             remote_v4: setup.remote_v4,
             remote_ufrags: setup.remote_ufrags,
+            bundle_mid: setup.bundle_mid,
+            later: Vec::new(),
             sockets: setup.sockets,
             addresses,
             relays,
@@ -691,20 +731,13 @@ impl Loop {
                         }
                     }
                     Command::RequestKeyframe => self.request_keyframe(Instant::now(), true),
-                    Command::Candidate(candidate, v4) => {
-                        let copies = v4
-                            .iter()
-                            .flat_map(|r| self.nat64.iter().filter_map(|p| r.through(*p)))
-                            .collect::<Vec<_>>();
-                        for candidate in std::iter::once(candidate).chain(copies) {
-                            self.rtc.add_remote_candidate(candidate);
-                            if self.drain(handler).is_none() {
-                                return self.set_state(handler, State::Closed);
-                            }
-                        }
-                        if let Some(v4) = v4 {
-                            self.remote_v4.push(v4);
-                            self.look_up_nat64();
+                    Command::Candidate(trickled) => {
+                        let current = self.remote_ufrags.last().map(String::as_str);
+                        let other = trickled.candidate.ufrag().is_none_or(|ufrag| Some(ufrag) != current);
+                        if self.restart.is_some() && other {
+                            self.later.push(trickled);
+                        } else if trickled.fits(current) && self.add_trickled(trickled, handler).is_none() {
+                            return self.set_state(handler, State::Closed);
                         }
                     }
                     Command::Stop => return self.close(handler),
@@ -740,7 +773,17 @@ impl Loop {
                         let _ = reply.send(offer.ok_or(Error::State("the session has nothing to offer")));
                     }
                     Command::Answer { sdp, reply } => {
-                        let _ = reply.send(self.finish_restart(&sdp));
+                        let later = self.finish_restart(&sdp);
+                        let (result, later) = match later {
+                            Ok(later) => (Ok(()), later),
+                            Err(e) => (Err(e), Vec::new()),
+                        };
+                        let _ = reply.send(result);
+                        for trickled in later {
+                            if self.add_trickled(trickled, handler).is_none() {
+                                return self.set_state(handler, State::Closed);
+                            }
+                        }
                     }
                     Command::Nat64 { prefixes, .. } => {
                         let candidates = prefixes
@@ -907,8 +950,9 @@ impl Loop {
     /// Takes the answer to the restart offer. str0m drops the old candidates as it takes it, so
     /// the session binds new sockets on the host's addresses as they are now and allocates on
     /// every TURN server again. Without an address or a TURN server it keeps the old path and
-    /// the offer, so the answer can be applied again once the network is back.
-    fn finish_restart(&mut self, sdp: &str) -> Result<(), Error> {
+    /// the offer, so the answer can be applied again once the network is back. Returns the
+    /// candidates the peer trickled for this answer before it came.
+    fn finish_restart(&mut self, sdp: &str) -> Result<Vec<Trickled>, Error> {
         let Some(restart) = &self.restart else {
             return Err(Error::State("there is no restart offer to answer"));
         };
@@ -944,11 +988,14 @@ impl Loop {
             return Err(Error::NoAddress);
         }
         let restart = self.restart.take().expect("checked above");
+        let later = std::mem::take(&mut self.later);
         self.rtc
             .sdp_api()
             .accept_answer(restart.pending, answer)
             .map_err(|e| Error::Sdp(e.to_string()))?;
+        let later = later.into_iter().filter(|t| t.fits(Some(&ufrag))).collect();
         self.remote_ufrags.push(ufrag);
+        self.bundle_mid = bundle_mid(sdp).unwrap_or_default().to_owned();
         self.generation += 1;
         let now = Instant::now();
         for socket in &mut self.sockets {
@@ -985,7 +1032,26 @@ impl Loop {
         self.nat64_asked = false;
         self.look_up_relays();
         self.look_up_nat64();
-        Ok(())
+        Ok(later)
+    }
+
+    /// Adds a candidate the peer trickled, with a copy under each NAT64 prefix found so far.
+    /// Returns `None` once the session is over.
+    fn add_trickled(&mut self, trickled: Trickled, handler: &mut dyn Handler) -> Option<()> {
+        let Trickled { candidate, v4 } = trickled;
+        let copies = v4
+            .iter()
+            .flat_map(|r| self.nat64.iter().filter_map(|p| r.through(*p)))
+            .collect::<Vec<_>>();
+        for candidate in std::iter::once(candidate).chain(copies) {
+            self.rtc.add_remote_candidate(candidate);
+            self.drain(handler)?;
+        }
+        if let Some(v4) = v4 {
+            self.remote_v4.push(v4);
+            self.look_up_nat64();
+        }
+        Some(())
     }
 
     /// Whether any of the session's servers is a TURN server.
@@ -1034,7 +1100,7 @@ impl Loop {
         loop {
             let deadline = self.poll_output(handler)?;
             for candidate in std::mem::take(&mut self.gathered) {
-                handler.local_candidate(&candidate);
+                handler.local_candidate(&candidate, &self.bundle_mid);
             }
             let dead = (0..self.relays.len()).find(|&i| self.relays[i].failed && self.relayed[i].is_some());
             if let Some(candidate) = dead.and_then(|i| self.relayed[i].take()) {
@@ -1154,6 +1220,20 @@ impl Loop {
     }
 }
 
+/// A candidate the peer trickled, kept as an IPv4 one too when NAT64 may have to reach it.
+struct Trickled {
+    candidate: Candidate,
+    v4: Option<RemoteV4>,
+}
+
+impl Trickled {
+    /// Whether the candidate belongs to the answer with the ICE username fragment `ufrag`, by
+    /// naming it or no other.
+    fn fits(&self, ufrag: Option<&str>) -> bool {
+        self.candidate.ufrag().is_none_or(|own| Some(own) == ufrag)
+    }
+}
+
 /// A restart offer waiting for its answer, and whether the restart gives up the direct path.
 struct PendingRestart {
     pending: SdpPendingOffer,
@@ -1161,15 +1241,21 @@ struct PendingRestart {
     relay_only: bool,
 }
 
+/// The media section of an SDP's bundled transport, the one its `BUNDLE` group names first, or
+/// the first one without a group (RFC 9143 section 7.2).
+fn bundle_mid(sdp: &str) -> Option<&str> {
+    sdp.lines()
+        .find_map(|line| line.trim().strip_prefix("a=group:BUNDLE "))
+        .and_then(|mids| mids.split_whitespace().next())
+        .or_else(|| mids(sdp).first().copied())
+}
+
 /// The ICE username fragment of an SDP's bundled transport, from the media section the
 /// `BUNDLE` group names first, or the first one without a group, or else the session's (RFC
 /// 8839 section 5.4, RFC 9143 section 7.2).
 fn ice_ufrag(sdp: &str) -> Option<String> {
     let lines = sdp.lines().map(str::trim).collect::<Vec<_>>();
-    let tag = lines
-        .iter()
-        .find_map(|line| line.strip_prefix("a=group:BUNDLE "))
-        .and_then(|mids| mids.split_whitespace().next());
+    let tag = bundle_mid(sdp);
     let mut sections = lines.split(|line| line.starts_with("m="));
     let ufrag = |section: &[&str]| {
         section
@@ -1285,7 +1371,7 @@ fn starts_picture(access_unit: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ice_ufrag, starts_picture};
+    use super::{bundle_mid, ice_ufrag, starts_picture};
 
     #[test]
     fn the_bundled_transport_takes_its_own_ufrag_over_the_session_one() {
@@ -1298,6 +1384,9 @@ mod tests {
         let tagged = "v=0\r\na=group:BUNDLE 1\r\nm=video 0 UDP/TLS/RTP/SAVPF 96\r\na=mid:0\r\n\
                       m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\na=ice-ufrag:tagged\r\n";
         assert_eq!(ice_ufrag(tagged).as_deref(), Some("tagged"));
+        assert_eq!(bundle_mid(tagged), Some("1"));
+        assert_eq!(bundle_mid(overridden), None);
+        assert_eq!(bundle_mid(session_only), Some("0"));
         assert_eq!(ice_ufrag("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n"), None);
     }
 
