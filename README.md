@@ -72,9 +72,9 @@ arrive and can do without. Candidates the sender trickles go to `add_remote_cand
 time after the offer, with the ICE username fragment of the answer they belong to when the
 signaling carries it. A candidate that comes before its answer waits for it, one left over from
 an answer that an ICE restart replaced is dropped, and an empty one ends the sender's candidates.
-A candidate named by an mDNS host name (RFC 8828), as a browser hides its host addresses, is
-refused with an error, because the session does not resolve names. Such a sender is reached
-through its server reflexive or relayed candidates instead.
+A candidate whose address is a host name, such as the mDNS name (RFC 8828) a browser gives for
+a host address, is refused with an error, because the session does not resolve names. Such a
+sender is reached through its server reflexive or relayed candidates instead.
 
 On an IPv6-only network with NAT64, the session finds the network's prefix by looking up
 `ipv4only.arpa` (RFC 7050) and adds an IPv6 address under it for each IPv4 UDP candidate of the
