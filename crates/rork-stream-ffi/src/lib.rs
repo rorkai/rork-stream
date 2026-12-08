@@ -11,7 +11,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
 use std::slice;
 
-use crate::{Config, Error, Handler, IceServer, Interfaces, Path, RelayTransport, Session, State, VideoFrame};
+use rork_stream::{Config, Error, Handler, IceServer, Interfaces, Path, RelayTransport, Session, State, VideoFrame};
 
 /// The call succeeded.
 pub const RORK_STREAM_OK: i32 = 0;

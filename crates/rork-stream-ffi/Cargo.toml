@@ -1,0 +1,10 @@
+[package]
+name = "rork-stream-ffi"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The C ABI of rork-stream, which scripts/build-xcframework.sh builds as the static library in CRorkStream.xcframework"
+publish = false
+
+[dependencies]
+rork-stream = { path = "../rork-stream" }

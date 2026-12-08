@@ -2,10 +2,9 @@
 //!
 //! The client offers one H.264 video section, an optional audio section and any number of SCTP
 //! data channels, runs full ICE as the controlling agent over UDP, and hands complete access
-//! units to the caller. Signaling stays with the caller. [`ffi`] exposes the same API to C and
-//! Swift.
+//! units to the caller. Signaling stays with the caller. The `rork-stream-ffi` crate exposes the
+//! same API to C and Swift.
 
-pub mod ffi;
 mod nat64;
 mod net;
 mod relay;

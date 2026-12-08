@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Shows a stream from a stream server such as rork-stream-dev-server.
+/// Shows a stream from a stream server such as test-sender.
 ///
 /// Launch arguments for unattended runs: `-connect <offer URL>` connects at launch,
 /// `-touches YES` sends a touch every 100 ms once connected, and `-report-after <seconds>`

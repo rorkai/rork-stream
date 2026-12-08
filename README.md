@@ -12,13 +12,14 @@ offer to the sender and brings back the answer by whatever means the sender spea
 
 | Path | What it is |
 |---|---|
-| `crates/rork-stream` | The client library, as a Rust API and a C ABI (`include/rork_stream.h`) |
-| `crates/rork-stream-dev-server` | A local server for development and tests: an ICE-lite peer that loops an H.264 file and echoes data channel messages |
-| `Package.swift`, `swift/` | `RorkStream`, the Swift package: the session, a VideoToolbox decoder and a display view |
+| `crates/rork-stream` | The client library's Rust API |
+| `crates/rork-stream-ffi` | The C ABI (`include/rork_stream.h`), a Rust library that `scripts/build-xcframework.sh` builds as the xcframework's static library |
+| `crates/test-sender` | The sender the tests and the demo stream from: an ICE-lite peer that loops an H.264 file and echoes data channel messages |
+| `Package.swift`, `Sources/` | `RorkStream`, the Swift package: the session, a VideoToolbox decoder and a display view |
 | `scripts/build-xcframework.sh` | Builds the library from source into `build/CRorkStream.xcframework` |
 | `scripts/release.sh` | Publishes a release whose prebuilt xcframework SwiftPM downloads |
 | `scripts/net-lab/` | A Docker lab that streams through coturn and NAT64, and across a change of network |
-| `demo/` | `RorkStreamDemo`, an iOS app that connects to the dev server, shows the video and measures touch round trips |
+| `demo/` | `RorkStreamDemo`, an iOS app that connects to the test sender, shows the video and measures touch round trips |
 
 ## Crypto backend
 
@@ -55,7 +56,7 @@ sender that expects a channel on a fixed SCTP stream instead, as a browser's `ne
 channel, `add_negotiated_channel` takes the stream id the two sides agreed on, and nothing is
 announced. The id has to be below the number of streams the sender allows, which the session
 cannot check. All channels share one application section, which the offer lists where the first
-channel was added. The dev server sets up a negotiated stream with `Sender::add_negotiated_channel`
+channel was added. The test sender sets up a negotiated stream with `Sender::add_negotiated_channel`
 and echoes on it.
 
 To reach a sender through a relay, add TURN servers before the offer. The session allocates a
@@ -184,14 +185,14 @@ SIGNING_IDENTITY="Apple Distribution: Example (TEAMID)" scripts/release.sh 1.2.3
 cargo test
 ```
 
-`crates/rork-stream/tests/streaming.rs` connects the client to the dev server over
+`crates/rork-stream/tests/streaming.rs` connects the client to the test sender over
 127.0.0.1. It checks that 30 KB frames arrive whole and in order and that a data channel
 message comes back. It also turns the picture while streaming and checks that every frame after
 each turn reports it, including the frames that do not carry the extension.
 `crates/rork-stream/tests/relay.rs` runs a TURN server in the test process and checks that a
 relay-only session streams through it, that the direct path wins the race when it works, and
 that a relay-only session fails when its relay is unreachable. With `Sender::set_signaled_only`
-the dev server lets in packets only from candidates that signaling named, so a relay-only session
+the test sender lets in packets only from candidates that signaling named, so a relay-only session
 reaches it only once the relayed candidate that `local_candidate` reported is passed to
 `Sender::add_remote_candidate`.
 
@@ -206,17 +207,17 @@ ends on the wrong path or goes a second without a frame.
 
 ## Demo
 
-Build the library and the test clips, then start the dev server and leave it running:
+Build the library and the test clips, then start the test sender and leave it running:
 
 ```sh
 scripts/build-xcframework.sh
 scripts/make-test-video.sh            # needs ffmpeg with libx264
-cargo run --release -p rork-stream-dev-server -- --fps 30 build/sample-30fps.h264
+cargo run --release -p test-sender -- --fps 30 build/sample-30fps.h264
 ```
 
 `make-test-video.sh` renders a sample scene from `scripts/test-video`, a list that scrolls while
 two shapes cross it, as a 720×1566 portrait clip at 30 and 60 fps. An H.264 file carries no frame
-rate, so the dev server's `--fps` sets the pace and should match the clip. `--rotation 90`
+rate, so the test sender's `--fps` sets the pace and should match the clip. `--rotation 90`
 marks every frame as turned, so a receiver shows it upright by turning it 90 degrees clockwise.
 
 In a second terminal, generate the demo project with [Tuist](https://tuist.dev), which
@@ -226,15 +227,15 @@ In a second terminal, generate the demo project with [Tuist](https://tuist.dev),
 cd demo && mise install && mise exec -- tuist generate
 ```
 
-Run `RorkStreamDemo` on a simulator and tap Connect. The simulator reaches the dev server on the
+Run `RorkStreamDemo` on a simulator and tap Connect. The simulator reaches the test sender on the
 Mac at 127.0.0.1. The app posts its offer to `/offer` and shows the video. Each touch goes out on
 an unreliable data channel and comes back as an echo, which gives a round trip time. The launch
 arguments `-connect <URL> -touches YES -report-after <seconds>` run the session unattended and
 print its numbers as one `METRICS` line. `-turn <URL> -turn-username <name> -turn-credential
 <password>` adds a TURN server and `-relay-only YES` uses only it, such as the lab's coturn after
 `scripts/net-lab/turn.sh --keep`. When the device's network changes or the session reports
-`disconnected`, the app restarts ICE with a `PATCH` of a new offer to the session URL the dev
-server gave in `Location`, trying three times, and the `METRICS` line counts the restarts and
+`disconnected`, the app restarts ICE with a `PATCH` of a new offer to the session URL the test
+sender gave in `Location`, trying three times, and the `METRICS` line counts the restarts and
 the longest gap between frames.
 
 ## Measured
@@ -263,8 +264,9 @@ so both saw the same load.
 
 Nothing in the library holds the rate down. The session hands over every access unit as it
 completes, and the decoder and the view take each frame as it comes. The rate is the clip's and
-the dev server's. The offer allows H.264 up to level 5.2. str0m's default of 3.1 would tell a
-sender that honours it to stay near 24 fps at 720×1566.
+the test sender's. The offer allows H.264 up to level 5.2. A 720×1566 picture is 45×98, or 4,410
+macroblocks, and level 3.1, str0m's default, allows at most 3,600 a frame, so this resolution
+needs a higher level at any frame rate.
 
 The sizes compare `demo/RorkStreamSizeLinked`, which calls every part of the package so the
 linker keeps all of it, with `demo/RorkStreamSizeEmpty`, which shows only text. Both are built
@@ -275,7 +277,7 @@ CODE_SIGNING_ALLOWED=NO`, their executables stripped with `strip -x` and their a
 The demo's CPU figure is the app's CPU time over 30 s of streaming, from `ps`. It includes
 decoding, which the simulator does in software inside the app (`H264SW.videocodec` is mapped
 into its process), and redrawing the numbers on screen. The library's own figure is `time` of a
-Rust process on macOS that ran a session against the dev server, with the Mac under other load
+Rust process on macOS that ran a session against the test sender, with the Mac under other load
 at the time.
 
 ## Not yet supported

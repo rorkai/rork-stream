@@ -1,4 +1,4 @@
-// A receive-only WebRTC client. See crates/rork-stream/src/ffi.rs for each function's contract.
+// A receive-only WebRTC client. See crates/rork-stream-ffi/src/lib.rs for each function's contract.
 
 #ifndef RORK_STREAM_H
 #define RORK_STREAM_H

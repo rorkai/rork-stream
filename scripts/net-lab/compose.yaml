@@ -20,7 +20,7 @@ services:
     ports: ["127.0.0.1:3478:3478/udp", "127.0.0.1:3478:3478/tcp", "127.0.0.1:443:443/tcp"]
   sender:
     image: debian:bookworm-slim
-    command: ["/lab/bin/rork-stream-dev-server", "--listen", "0.0.0.0:8080", "--ip", "172.30.1.3", "--fps", "60", "/lab/sample.h264"]
+    command: ["/lab/bin/test-sender", "--listen", "0.0.0.0:8080", "--ip", "172.30.1.3", "--fps", "60", "/lab/sample.h264"]
     volumes: ["./.state/bin:/lab/bin:ro", "./.state/sample.h264:/lab/sample.h264:ro"]
     networks:
       media: { ipv4_address: 172.30.1.3 }

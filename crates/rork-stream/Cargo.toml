@@ -3,11 +3,8 @@ name = "rork-stream"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "A receive-only WebRTC client on str0m with a C ABI for Apple platforms"
+description = "A receive-only WebRTC client on str0m: H.264 video and data channels over ICE, DTLS-SRTP and TURN"
 publish = false
-
-[lib]
-crate-type = ["lib", "staticlib"]
 
 [dependencies]
 if-addrs = "0.15"
@@ -26,5 +23,5 @@ str0m = { version = "0.26", default-features = false, features = ["apple-crypto"
 str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
 
 [dev-dependencies]
-rork-stream-dev-server = { path = "../rork-stream-dev-server" }
+test-sender = { path = "../test-sender" }
 turn-server-proto = "0.8"
