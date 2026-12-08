@@ -6,7 +6,7 @@ Add the package to `Package.swift`, or by its URL in Xcode, and depend on the `R
 product:
 
 ```swift
-.package(url: "https://github.com/rorkai/rork-stream", from: "0.3.1"),
+.package(url: "https://github.com/rorkai/rork-stream", from: "0.4.0"),
 ```
 
 Each release ships the Rust library prebuilt, as `CRorkStream.xcframework.zip` on its GitHub

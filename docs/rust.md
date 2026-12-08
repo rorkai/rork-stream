@@ -4,7 +4,7 @@ The crate isn't on crates.io yet. Depend on it through Git, pinned to a release 
 
 ```toml
 [dependencies]
-rork-stream = { git = "https://github.com/rorkai/rork-stream", tag = "0.3.1" }
+rork-stream = { git = "https://github.com/rorkai/rork-stream", tag = "0.4.0" }
 ```
 
 `cargo doc --open -p rork-stream` documents every type. `crates/rork-stream/examples/receive.rs`
@@ -13,6 +13,22 @@ is a complete receiver that posts its offer over HTTP and prints what arrives.
 On Apple targets the crypto backend compiles a small Swift bridge with the first `swiftc` on
 `PATH`. A toolchain other than Xcode's lacks the iOS SDK's modules, so put Xcode's first, as
 `scripts/build-xcframework.sh` does. [Crypto backend](crypto.md) says why.
+
+## The C ABI from Rust
+
+Since 0.4.0 the C ABI is its own crate, `rork-stream-ffi`, and `rork-stream` no longer has an
+`ffi` module. A Rust caller that used `rork_stream::ffi` depends on the new crate and imports
+from it instead:
+
+```toml
+rork-stream-ffi = { git = "https://github.com/rorkai/rork-stream", tag = "0.4.0" }
+```
+
+```rust
+use rork_stream_ffi::{RorkStreamCallbacks, rork_stream_session_new};
+```
+
+The functions, constants and types keep their names, and `include/rork_stream.h` is unchanged.
 
 ## A session
 

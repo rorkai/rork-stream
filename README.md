@@ -3,7 +3,7 @@
 # rork-stream
 
 **Receive-only WebRTC for iOS, in Rust.**<br>
-Live H.264 video and data channels from any WebRTC sender, decoded in hardware.
+Live H.264 video and data channels from any WebRTC sender, decoded with VideoToolbox.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/rorkai/rork-stream/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/rorkai/rork-stream/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/rorkai/rork-stream?label=release&style=flat-square)](https://github.com/rorkai/rork-stream/releases)
@@ -23,16 +23,16 @@ video on screen and a data channel back to the sender in a few lines of Swift.
 
 It implements only the receiving half of WebRTC, so it stays small. It adds about 2.3 MB to a
 Release app, and on Apple platforms it runs DTLS and SRTP on the system's crypto instead of
-bundling OpenSSL or BoringSSL. The core is Rust on [str0m](https://github.com/algesten/str0m), and a Swift package
-wraps it with a VideoToolbox decoder and a display view.
+bundling OpenSSL or BoringSSL. The core is Rust on [str0m](https://github.com/algesten/str0m),
+and a Swift package wraps it with a VideoToolbox decoder and a display view.
 
 Signaling stays yours. The library writes an SDP offer and takes the answer, however your
 sender exchanges them.
 
 ## Features
 
-- **H.264 video**, decoded in hardware. After a lost packet the session asks for a key frame,
-  so every frame it hands over decodes.
+- **H.264 video**, decoded with VideoToolbox, in hardware where the device has a decoder. After
+  a lost packet the session asks for a key frame, so every frame it hands over decodes.
 - **Data channels** over SCTP, reliable or not, announced in band or negotiated by both sides.
 - **Any network path.** Media comes straight over UDP, or through TURN over UDP, TCP or TLS,
   raced against the direct path.
@@ -49,13 +49,14 @@ Add the package in Xcode by its URL, or in `Package.swift`, and depend on the `R
 product:
 
 ```swift
-.package(url: "https://github.com/rorkai/rork-stream", from: "0.3.1"),
+.package(url: "https://github.com/rorkai/rork-stream", from: "0.4.0"),
 ```
 
 Make an offer, send it to your sender, apply its answer and start. The delegate decodes each
 frame and shows it:
 
 ```swift
+import Foundation
 import RorkStream
 
 final class Receiver: StreamSessionDelegate {
@@ -87,11 +88,16 @@ try session.start(delegate: Receiver { videoView.enqueue($0.sampleBuffer) })
 From Rust, depend on the `rork-stream` crate through Git, as [`docs/rust.md`](docs/rust.md) shows.
 
 To try it without a sender of your own, run the demo app against the test sender in this
-repository:
+repository. Build the library and the test clips, then start the sender and leave it running:
 
 ```sh
 scripts/build-xcframework.sh && scripts/make-test-video.sh
 cargo run --release -p test-sender -- --fps 30 build/sample-30fps.h264
+```
+
+In a second terminal, generate the demo project:
+
+```sh
 cd demo && mise install && mise exec -- tuist generate
 ```
 
@@ -121,7 +127,8 @@ flowchart TB
   SENDER <-- "offer · answer" --> SIGNALING
   SIGNALING <--> SESSION
   SESSION <--> FFI
-  SENDER -- "video · data channels" --> CORE
+  SENDER -- "video" --> CORE
+  SENDER <-- "data channels" --> CORE
 ```
 
 | Part | What it is |
@@ -133,15 +140,17 @@ flowchart TB
 
 ## How it works
 
-The app creates a session, adds a video section and any data channels, and sends the offer
-through its own signaling. Once it applies the answer and starts the session, the Rust core
-gathers a candidate on each local address and allocates relays on any TURN servers. It then runs
-ICE as the controlling agent and finishes DTLS-SRTP. From there it turns RTP packets into
+The app creates a session and adds a video section and any data channels. Creating the offer
+binds a socket on each local address and lists those host candidates in it, and the app sends
+the offer through its own signaling. Once it applies the answer and starts the session, the Rust
+core allocates relays on any TURN servers and reports them through `didGather`. It then runs ICE
+as the controlling agent and finishes DTLS-SRTP. From there it turns RTP packets into
 complete H.264 access units on its own thread.
 
 After a gap in the packets, the core holds frames back until the next key frame and asks the
 sender for one, so every access unit it hands over decodes. The Swift layer decodes each one
-with VideoToolbox and puts it on an `AVSampleBufferDisplayLayer` for immediate display.
+with VideoToolbox, in hardware where the device has a decoder, and puts it on an
+`AVSampleBufferDisplayLayer` for immediate display.
 
 ## Going deeper
 
