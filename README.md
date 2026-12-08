@@ -264,8 +264,9 @@ so both saw the same load.
 
 Nothing in the library holds the rate down. The session hands over every access unit as it
 completes, and the decoder and the view take each frame as it comes. The rate is the clip's and
-the test sender's. The offer allows H.264 up to level 5.2. str0m's default of 3.1 would tell a
-sender that honours it to stay near 24 fps at 720×1566.
+the test sender's. The offer allows H.264 up to level 5.2. A 720×1566 picture is 45×98, or 4,410
+macroblocks, and level 3.1, str0m's default, allows at most 3,600 a frame, so this resolution
+needs a higher level at any frame rate.
 
 The sizes compare `demo/RorkStreamSizeLinked`, which calls every part of the package so the
 linker keeps all of it, with `demo/RorkStreamSizeEmpty`, which shows only text. Both are built
