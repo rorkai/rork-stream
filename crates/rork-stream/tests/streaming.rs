@@ -1,11 +1,11 @@
-//! Runs the client against the dev server over the loopback interface.
+//! Runs the client against the test sender over the loopback interface.
 
 use std::net::UdpSocket;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use rork_stream::{Config, Handler, Interfaces, Session, State, VideoFrame};
-use rork_stream_dev_server::{Sender, Video};
+use test_sender::{Sender, Video};
 
 enum Seen {
     State(State),

@@ -1,4 +1,4 @@
-//! Runs the client against the dev server through a TURN server on the loopback interface.
+//! Runs the client against the test sender through a TURN server on the loopback interface.
 
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rork_stream::{Config, Handler, IceServer, Interfaces, Path, RelayTransport, Session, State, VideoFrame};
-use rork_stream_dev_server::{Sender, Video};
+use test_sender::{Sender, Video};
 use turn_server_proto::api::{TurnServerApi, TurnServerPollRet};
 use turn_server_proto::server::TurnServer;
 use turn_server_proto::stun::agent::Transmit;

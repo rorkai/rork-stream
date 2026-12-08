@@ -1,6 +1,6 @@
 #!/bin/sh
-# Builds the Rust library for iOS devices and the Apple silicon simulator and packs it with its
-# C header into build/CRorkStream.xcframework, which Package.swift links.
+# Builds the C ABI crate, rork-stream-ffi, for iOS devices and the Apple silicon simulator and
+# packs it with its C header into build/CRorkStream.xcframework, which Package.swift links.
 #
 # Needs Xcode, rustup and the two targets:
 #   rustup target add aarch64-apple-ios aarch64-apple-ios-sim
@@ -21,16 +21,16 @@ export PATH="$shim:$PATH"
 
 targets="aarch64-apple-ios aarch64-apple-ios-sim"
 for target in $targets; do
-    cargo build --manifest-path "$root/Cargo.toml" --release -p rork-stream --target "$target"
+    cargo build --manifest-path "$root/Cargo.toml" --release -p rork-stream-ffi --target "$target"
 done
 
 rm -rf "$out/CRorkStream.xcframework" "$out/headers"
 mkdir -p "$out/headers/CRorkStream"
-cp "$root/crates/rork-stream/include/rork_stream.h" "$out/headers/CRorkStream/"
+cp "$root/crates/rork-stream-ffi/include/rork_stream.h" "$out/headers/CRorkStream/"
 cat > "$out/headers/CRorkStream/module.modulemap" <<'MAP'
 module CRorkStream {
     header "rork_stream.h"
-    link "rork_stream"
+    link "rork_stream_ffi"
     link framework "Security"
     export *
 }
@@ -38,7 +38,7 @@ MAP
 
 set --
 for target in $targets; do
-    set -- "$@" -library "$target_dir/$target/release/librork_stream.a" -headers "$out/headers"
+    set -- "$@" -library "$target_dir/$target/release/librork_stream_ffi.a" -headers "$out/headers"
 done
 xcodebuild -create-xcframework "$@" -output "$out/CRorkStream.xcframework"
 echo "built $out/CRorkStream.xcframework"

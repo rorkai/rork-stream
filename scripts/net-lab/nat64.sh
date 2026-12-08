@@ -1,5 +1,5 @@
 #!/bin/sh
-# Streams from the dev server to a client on an IPv6-only network that reaches the IPv4 sender
+# Streams from the test sender to a client on an IPv6-only network that reaches the IPv4 sender
 # and coturn only through a NAT64 (tayga) and DNS64 (CoreDNS), and prints, for each case, which
 # path media took, how soon the first frame came and the frame rate. It fails when a case takes
 # another path or streams below 55 fps.

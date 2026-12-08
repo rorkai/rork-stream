@@ -1,5 +1,5 @@
 #!/bin/sh
-# Streams from the dev server through coturn in Docker and prints, for each network, which path
+# Streams from the test sender through coturn in Docker and prints, for each network, which path
 # media took, how soon the first frame came and the frame rate. It fails when a case takes another
 # path or streams below 55 fps.
 #

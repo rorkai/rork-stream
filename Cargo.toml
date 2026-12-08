@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/rork-stream", "crates/rork-stream-dev-server"]
+members = ["crates/rork-stream", "crates/rork-stream-ffi", "crates/test-sender"]
 
 [profile.release]
 opt-level = "z"

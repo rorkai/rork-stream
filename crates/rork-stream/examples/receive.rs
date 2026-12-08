@@ -1,5 +1,5 @@
 //! Receives a stream from a server that answers an SDP offer posted over HTTP, such as
-//! `rork-stream-dev-server`, and prints what happened.
+//! `test-sender`, and prints what happened.
 //!
 //! Usage: `receive <http://host:port/offer> [--turn URL USER PASSWORD]... [--relay-only]
 //! [--loopback] [--seconds N] [--reconnect]`.

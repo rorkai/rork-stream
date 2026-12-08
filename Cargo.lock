@@ -1222,19 +1222,19 @@ version = "0.1.0"
 dependencies = [
  "if-addrs",
  "mio",
- "rork-stream-dev-server",
  "rustls",
  "rustls-platform-verifier",
  "str0m",
+ "test-sender",
  "turn-client-proto",
  "turn-server-proto",
 ]
 
 [[package]]
-name = "rork-stream-dev-server"
+name = "rork-stream-ffi"
 version = "0.1.0"
 dependencies = [
- "str0m",
+ "rork-stream",
 ]
 
 [[package]]
@@ -1711,6 +1711,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "test-sender"
+version = "0.1.0"
+dependencies = [
+ "str0m",
 ]
 
 [[package]]

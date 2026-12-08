@@ -1,5 +1,5 @@
 #!/bin/sh
-# Renders the sample scene in scripts/test-video as the clips the dev server plays:
+# Renders the sample scene in scripts/test-video as the clips the test sender plays:
 # build/sample-30fps.h264 and build/sample-60fps.h264. Each is 12 s of a 720×1566 portrait
 # phone screen in H.264 Constrained Baseline at 2 Mbit/s, with an IDR every 2 s and access unit
 # delimiters. Needs Xcode and ffmpeg with libx264.

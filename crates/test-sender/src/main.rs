@@ -1,13 +1,13 @@
 //! Serves `POST /offer` and streams a looped H.264 file to one viewer.
 //!
-//! Usage: `rork-stream-dev-server [--listen 127.0.0.1:8080] [--ip 127.0.0.1] [--fps 30]
+//! Usage: `test-sender [--listen 127.0.0.1:8080] [--ip 127.0.0.1] [--fps 30]
 //! [--rotation 90] <file.h264>`. An Annex B stream carries no frame rate, so `--fps` sets the pace
 //! and should match the clip. `--rotation` tells the viewer to turn the picture that many degrees
 //! clockwise. Without it the frames carry no rotation.
 
 use std::net::{IpAddr, TcpListener};
 
-use rork_stream_dev_server::{Sender, Video};
+use test_sender::{Sender, Video};
 
 fn main() -> std::io::Result<()> {
     let mut listen = "127.0.0.1:8080".to_owned();
@@ -47,7 +47,7 @@ fn main() -> std::io::Result<()> {
         std::process::exit(2);
     }
     let Some(path) = file else {
-        eprintln!("usage: rork-stream-dev-server [--listen ADDR] [--ip IP] [--fps N] [--rotation DEGREES] <file.h264>");
+        eprintln!("usage: test-sender [--listen ADDR] [--ip IP] [--fps N] [--rotation DEGREES] <file.h264>");
         std::process::exit(2);
     };
     let mut video = Video::from_annex_b(&std::fs::read(&path)?, fps)?;

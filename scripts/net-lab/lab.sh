@@ -1,5 +1,5 @@
 # Shared by turn.sh and nat64.sh, which source it. It makes the lab's TLS certificate, builds
-# the receiver and the dev server for Linux and defines start_lab and check.
+# the receiver and the test sender for Linux and defines start_lab and check.
 
 lab=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$lab/../.." && pwd)
@@ -27,12 +27,12 @@ if ! openssl x509 -checkend 86400 -noout -in "$certs/server.pem" >/dev/null 2>&1
     chmod 644 "$certs/server.key"
 fi
 
-echo "building the receiver and the dev server for Linux"
+echo "building the receiver and the test sender for Linux"
 docker run --rm -v "$root:/src:ro" -v rork-stream-net-lab-cargo:/usr/local/cargo/registry \
     -v rork-stream-net-lab-target:/target -v "$state/bin:/out" -e CARGO_TARGET_DIR=/target -w /src \
     rust:1-bookworm sh -c 'cargo build -q --release -p rork-stream --example receive \
-        && cargo build -q --release -p rork-stream-dev-server \
-        && cp /target/release/examples/receive /target/release/rork-stream-dev-server /out/'
+        && cargo build -q --release -p test-sender \
+        && cp /target/release/examples/receive /target/release/test-sender /out/'
 
 # nat64.sh sets lab_extra to the compose file it adds.
 compose() { docker compose -p rork-stream-net-lab -f "$lab/compose.yaml" ${lab_extra:+-f "$lab/$lab_extra"} "$@"; }
