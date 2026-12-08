@@ -44,9 +44,9 @@ const H264_FORMATS: [(u8, u8, bool, u32); 7] = [
     (114, 115, true, 0x6400),
 ];
 
-/// The highest H.264 level the session says it decodes, 5.2. str0m 0.26 offers 3.1, whose
-/// 108,000 macroblocks a second (ITU-T H.264 table A-1) hold a sender that honours it to about
-/// 24 fps for a 720×1566 portrait phone screen.
+/// The highest H.264 level the session says it decodes, 5.2. str0m 0.26 offers 3.1, which allows
+/// at most 3,600 macroblocks a frame (ITU-T H.264 table A-1). A 720×1566 portrait phone screen is
+/// 45×98, or 4,410, so it needs a higher level at any frame rate.
 const H264_LEVEL: u32 = 0x34;
 
 /// How long `stop` lets the closing messages go out before it gives up on them.
