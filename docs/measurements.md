@@ -1,0 +1,54 @@
+# Measurements
+
+## Latency, frame rate and CPU
+
+On 2026-12-02, with Xcode 27.2 on an M5 Max, the sample clips at 2 Mbit/s, and the iOS 26.5
+simulator over loopback:
+
+| What | 30 fps | 60 fps |
+|---|---|---|
+| DTLS connected to the first decoded frame handed to the display layer | 17–28 ms | 17–31 ms |
+| Connect tap to that frame, including the HTTP offer and answer | 103–262 ms | 141–289 ms |
+| Frames decoded and handed to the display layer | 30.0 fps | 60.1 fps |
+| Average decode time per run | 2.0–2.3 ms | 1.7–2.0 ms |
+| Demo app CPU over 30 s, as one core's share | 22–23% | 33% |
+| Library CPU alone, in a macOS process receiving the same clip for 8 s | 3.1–3.2% | 4.2–4.4% |
+| Touch echo round trip, 92 of 92 messages in each run | 2–4 ms p50, 7–35 ms p95 | 1–3 ms p50, 3–38 ms p95 |
+
+The Mac ran other heavy work during these runs, at a load average of 8 to 14, which slows the
+HTTP exchange with the local server most. Twelve cold launches alternated between the two rates,
+so both saw the same load.
+
+Nothing in the library holds the rate down. The session hands over every access unit as it
+completes, and the decoder and the view take each frame as it comes. The rate is the clip's and
+the test sender's. The offer allows H.264 up to level 5.2. str0m's default of 3.1 would tell a
+sender that honours it to stay near 24 fps at 720×1566.
+
+The demo's CPU figure is the app's CPU time over 30 s of streaming, from `ps`. It includes
+decoding, which the simulator does in software inside the app (`H264SW.videocodec` is mapped
+into its process), and redrawing the numbers on screen. The library's own figure is `time` of a
+Rust process on macOS that ran a session against the test sender, with the Mac under other load
+at the time.
+
+## Size
+
+The sizes compare `demo/RorkStreamSizeLinked`, which calls every part of the package so the
+linker keeps all of it, with `demo/RorkStreamSizeEmpty`, which shows only text. Both are built
+with `xcodebuild -configuration Release -destination 'generic/platform=iOS'
+CODE_SIGNING_ALLOWED=NO`, their executables stripped with `strip -x` and their apps zipped with
+`zip -9`.
+
+On 2026-12-08, with Xcode 27.2 on the same Mac, the two apps were built against the 0.3.0
+xcframework and against one built from this layout. Since 0.3.1 the C ABI is its own crate,
+`rork-stream-ffi`, built only as a static library. Before, one crate was built both as a Rust
+library and as the static library.
+
+| What | 0.3.0 | Since 0.3.1 |
+|---|---|---|
+| Static library in the xcframework, per platform | 93 MB | 12 MB |
+| Release zip of the xcframework | 44 MB | 7.2 MB |
+| Added to the executable of a Release arm64 app, stripped | 6.79 MB | 2.34 MB |
+| Added to that app zipped | 2.31 MB | 1.44 MB |
+
+On 2026-12-02, an earlier version of the library, before trickle ICE and negotiated data
+channels, added 4.47 MB to the stripped executable and 2.29 MB to the zipped app.

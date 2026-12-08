@@ -1,288 +1,162 @@
+<div align="center">
+
 # rork-stream
 
-A receive-only WebRTC client for iOS, written in Rust on [str0m](https://github.com/algesten/str0m).
+**Receive-only WebRTC for iOS, in Rust.**<br>
+Live H.264 video and data channels from any WebRTC sender, decoded in hardware.
 
-It offers a receive-only H.264 video section, an optional audio section and any number of SCTP
-data channels. Then it runs full ICE as the controlling agent, finishes DTLS-SRTP, and hands each
-complete H.264 access unit to the caller. Media comes straight over UDP, or through a TURN server
-reached over UDP, TCP or TLS when the direct path is blocked. The caller owns signaling: it carries the
-offer to the sender and brings back the answer by whatever means the sender speaks.
+[![CI](https://img.shields.io/github/actions/workflow/status/rorkai/rork-stream/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/rorkai/rork-stream/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/rorkai/rork-stream?label=release&style=flat-square)](https://github.com/rorkai/rork-stream/releases)
+[![license](https://img.shields.io/badge/license-Apache--2.0-4c1?style=flat-square)](./LICENSE)
+[![iOS](https://img.shields.io/badge/iOS-17%2B-000?style=flat-square)](./Package.swift)
+[![SwiftPM](https://img.shields.io/badge/SwiftPM-compatible-f05138?style=flat-square)](./Package.swift)
 
-## Layout
+[Quick start](#quick-start) · [Architecture](#architecture) · [How it works](#how-it-works) · [Docs](#going-deeper)
 
-| Path | What it is |
-|---|---|
-| `crates/rork-stream` | The client library's Rust API |
-| `crates/rork-stream-ffi` | The C ABI (`include/rork_stream.h`), built as the static library in the xcframework |
-| `crates/test-sender` | The sender the tests and the demo stream from: an ICE-lite peer that loops an H.264 file and echoes data channel messages |
-| `Package.swift`, `Sources/` | `RorkStream`, the Swift package: the session, a VideoToolbox decoder and a display view |
-| `scripts/build-xcframework.sh` | Builds the library from source into `build/CRorkStream.xcframework` |
-| `scripts/release.sh` | Publishes a release whose prebuilt xcframework SwiftPM downloads |
-| `scripts/net-lab/` | A Docker lab that streams through coturn and NAT64, and across a change of network |
-| `demo/` | `RorkStreamDemo`, an iOS app that connects to the test sender, shows the video and measures touch round trips |
+</div>
 
-## Crypto backend
+## Overview
 
-On Apple platforms the library uses str0m's `apple-crypto` backend. It runs DTLS 1.2 and 1.3
-through [dimpl](https://crates.io/crates/dimpl), and SRTP, on CryptoKit, CommonCrypto and the
-Security framework. Elsewhere, such as on a Linux test runner, it uses `rust-crypto`.
+rork-stream shows a live stream from a WebRTC sender in an iOS app. The sender can be anything
+that speaks WebRTC, such as a server that streams a screen, a camera or a game. The app gets the
+video on screen and a data channel back to the sender in a few lines of Swift.
 
-The Apple backend ships no cryptographic code of its own, so the app's binary holds no
-copy of BoringSSL, OpenSSL or AWS-LC to sign, declare and keep patched. It builds from source
-with Xcode alone, without the C and assembly toolchain that `aws-lc-rs` and `openssl` need.
-`rust-crypto` would build for iOS too. With dimpl 0.9 it also enables certificate generation
-through `rcgen`, which pulls in `aws-lc-rs` (seen with `cargo tree` on 2026-12-01).
+It implements only the receiving half of WebRTC, so it stays small. It adds about 2.3 MB to a
+Release app, and on Apple platforms it runs DTLS and SRTP on the system's crypto instead of
+bundling OpenSSL or BoringSSL. The core is Rust on [str0m](https://github.com/algesten/str0m), and a Swift package
+wraps it with a VideoToolbox decoder and a display view.
 
-TLS to a `turns:` server is the exception. It runs on [rustls](https://github.com/rustls/rustls)
-with the `ring` provider, so the binary does hold ring's cryptographic code, which builds with the
-C compiler Xcode ships. The server's certificate is checked by
-[rustls-platform-verifier](https://github.com/rustls/rustls-platform-verifier), which on Apple
-platforms asks the Security framework, so it trusts what the device trusts.
+Signaling stays yours. The library writes an SDP offer and takes the answer, however your
+sender exchanges them.
 
-## Use from Rust
+## Features
 
-```rust
-let session = Session::new(Config::default());
-session.add_video()?;
-let input = session.add_channel("input", false, Some(0))?;
-let offer = session.create_offer()?;
-let answer = your_signaling(offer)?;
-session.apply_answer(&answer)?;
-session.start(Box::new(handler))?;
-```
+- **H.264 video**, decoded in hardware. After a lost packet the session asks for a key frame,
+  so every frame it hands over decodes.
+- **Data channels** over SCTP, reliable or not, announced in band or negotiated by both sides.
+- **Any network path.** Media comes straight over UDP, or through TURN over UDP, TCP or TLS,
+  raced against the direct path.
+- **IPv6-only networks**, through NAT64.
+- **ICE restart** when the network changes, with media flowing on the old path until then.
+- **Trickle ICE** in both directions.
+- **Rotation** from the video orientation header extension.
+- **Low latency.** The first decoded frame reached the display layer 17–31 ms after DTLS
+  connected, on a simulator over loopback ([measurements](docs/measurements.md)).
 
-A channel from `add_channel` announces itself to the sender once SCTP is up (RFC 8832). For a
-sender that expects a channel on a fixed SCTP stream instead, as a browser's `negotiated: true`
-channel, `add_negotiated_channel` takes the stream id the two sides agreed on, and nothing is
-announced. The id has to be below the number of streams the sender allows, which the session
-cannot check. All channels share one application section, which the offer lists where the first
-channel was added. The test sender sets up a negotiated stream with `Sender::add_negotiated_channel`
-and echoes on it.
+## Quick start
 
-To reach a sender through a relay, add TURN servers before the offer. The session allocates a
-relayed candidate on each once it starts and races them against the direct path, and the handler's
-`path` reports which one media took. `Config::relay_only` skips the direct path, as for a retry
-after it failed. A session with no direct path whose relays all failed reports `State::Failed`,
-then `Closed`.
-
-```rust
-session.add_ice_server(IceServer {
-    url: "turns:turn.example.com:443?transport=tcp".into(),
-    username: Some(username),
-    credential: Some(password),
-});
-```
-
-Relayed candidates are not in the offer. The handler's `local_candidate` reports each one once
-it is allocated, as the value of its `a=candidate` line with the mid that the answer's `BUNDLE`
-group names first, for signaling that trickles candidates (RFC 8838). A sender that answers
-checks rather than sends its own, such as an ICE lite one, learns them from the checks that
-arrive and can do without. Candidates the sender trickles go to `add_remote_candidate` at any
-time after the offer, with the ICE username fragment of the answer they belong to when the
-signaling carries it. A candidate that comes before its answer waits for it, one left over from
-an answer that an ICE restart replaced is dropped, and an empty one ends the sender's candidates.
-A candidate whose address is a host name, such as the mDNS name (RFC 8828) a browser gives for
-a host address, is refused with an error, because the session does not resolve names. Such a
-sender is reached through its server reflexive or relayed candidates instead.
-
-On an IPv6-only network with NAT64, the session finds the network's prefix by looking up
-`ipv4only.arpa` (RFC 7050) and adds an IPv6 address under it for each IPv4 UDP candidate of the
-sender, in the answer or trickled (RFC 6052), so the direct path works through the NAT64. A TURN
-server named by an IPv4 address, or by a name without an IPv6 one, gets the same treatment.
-
-When the network changes or the path fails, `restart_ice` returns an offer that restarts ICE
-(RFC 8445 section 9), which the caller sends to the sender, and `apply_answer` takes its answer.
-Media keeps flowing on the old path until then. The session then binds sockets on the addresses
-the host has at that moment and starts allocating again on the TURN servers it was started
-with, and the new pairs are checked as the allocations come in. The restart offer carries no
-candidates, so `local_candidate` reports the new host and relayed ones. `apply_answer` returns
-before any of that succeeds, so a relay-only session whose TURN servers stay unreachable ends with
-`Failed`, and the caller opens a new one. Noticing the change is the caller's, such as through
-`NWPathMonitor` on Apple platforms, because so is signaling. `restart_ice(true)` reconnects
-through the relays alone. Calling `restart_ice`
-again before the answer returns the same offer, so a late answer still fits.
-
-`start` returns before ICE, DTLS and SCTP are up. Send on a channel once the handler's
-`channel_open` has reported it, because a message sent earlier is dropped.
-
-After a gap in the RTP sequence, the session holds frames back until the next key frame and
-sends a picture loss indication (RFC 4585) at most every 300 ms. So every access unit it hands
-over decodes.
-
-A sender whose picture turns, as a phone's camera or a simulated device does when it rotates,
-can keep sending frames of the same shape and say how to turn them in the video orientation
-header extension (3GPP TS 26.114 section 7.4.5). Each `VideoFrame` carries that as `rotation`,
-the clockwise turn in degrees that shows the picture upright. Senders give it on key frames and
-when it changes, so the session keeps the last value for the frames in between. The value
-belongs to the RTP stream that gave it. A new stream on the same media section, with a new SSRC,
-starts at 0 until it gives its own, while an ICE restart keeps the stream and its value.
-
-## Use from Swift
-
-Add the package to `Package.swift`, or by its URL in Xcode, and depend on the `RorkStream`
+Add the package in Xcode by its URL, or in `Package.swift`, and depend on the `RorkStream`
 product:
 
 ```swift
-.package(url: "https://github.com/rorkai/rork-stream", from: "0.1.0"),
+.package(url: "https://github.com/rorkai/rork-stream", from: "0.3.1"),
 ```
 
-Each release ships the Rust library prebuilt, as `CRorkStream.xcframework.zip` on its GitHub
-release, and SwiftPM downloads it and checks its checksum. Use it like this:
+Make an offer, send it to your sender, apply its answer and start. The delegate decodes each
+frame and shows it:
 
 ```swift
+import RorkStream
+
+final class Receiver: StreamSessionDelegate {
+    private let decoder: H264Decoder
+
+    init(show: @escaping @MainActor (H264Decoder.Frame) -> Void) {
+        decoder = H264Decoder { frame in
+            Task { @MainActor in show(frame) }
+        }
+    }
+
+    func session(_ session: StreamSession, didReceive accessUnit: AccessUnit) {
+        decoder.decode(accessUnit)
+    }
+
+    func session(_ session: StreamSession, didChange state: StreamSession.State) {}
+    func session(_ session: StreamSession, didOpen channel: StreamSession.Channel) {}
+    func session(_ session: StreamSession, didClose channel: StreamSession.Channel) {}
+    func session(_ session: StreamSession, didReceive data: Data, on channel: StreamSession.Channel, binary: Bool) {}
+}
+
 let session = StreamSession()
 try session.addVideo()
-let input = try session.addChannel(label: "input", ordered: false, maxRetransmits: 0)
-let answer = try await yourSignaling(try session.createOffer())
+let answer = try await yourSignaling(session.createOffer())
 try session.applyAnswer(answer)
-try session.start(delegate: receiver)
+try session.start(delegate: Receiver { videoView.enqueue($0.sampleBuffer) })
 ```
 
-The delegate is called on the session's thread. Hand each `AccessUnit` to `H264Decoder`, which
-decodes it with a `VTDecompressionSession` and returns a sample buffer marked for immediate
-display. Enqueue that buffer on a `StreamVideoView`, which is backed by an
-`AVSampleBufferDisplayLayer`. When decoding falls more than eight frames behind, the decoder
-drops frames up to the next key frame and calls its `keyframeNeeded` closure, which can call
-`requestKeyframe()` on the session.
+From Rust, depend on the `rork-stream` crate through Git, as [`docs/rust.md`](docs/rust.md) shows.
 
-`AccessUnit` and the decoder's `Frame` carry the sender's `rotation` as a `VideoRotation`, one of
-four quarter turns. `StreamVideoView` shows a frame as it is, so an app that receives turned
-pictures applies the rotation itself.
-
-The package needs iOS 17 and runs on devices and Apple silicon simulators. It carries a privacy
-manifest, `PrivacyInfo.xcprivacy`, that declares no tracking and no collected data.
-
-### Build from source
-
-On a branch, or in a checkout where `scripts/build-xcframework.sh` has run, the package links
-`build/CRorkStream.xcframework` instead of downloading it. No binary is checked in.
+To try it without a sender of your own, run the demo app against the test sender in this
+repository:
 
 ```sh
-rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-scripts/build-xcframework.sh
-```
-
-Then add the checkout by path. If Xcode resolved the package before the build, reset its package
-caches so it reads the manifest again.
-
-### Release
-
-The Release workflow, run by hand with a version, calls `scripts/release.sh`. The script builds
-and zips the xcframework, writes the version and the zip's checksum into `Package.swift` in a
-commit of its own, tags that commit, and uploads the zip to the GitHub release. The tag has to
-hold the checksum of its own asset, so the script makes the tag rather than reacting to one.
-
-The workflow does not sign the xcframework, because the repository holds no signing identity.
-To sign a release, run the script on a Mac whose keychain has an Apple Distribution identity:
-
-```sh
-SIGNING_IDENTITY="Apple Distribution: Example (TEAMID)" scripts/release.sh 1.2.3
-```
-
-## Test
-
-```sh
-cargo test
-```
-
-`crates/rork-stream/tests/streaming.rs` connects the client to the test sender over
-127.0.0.1. It checks that 30 KB frames arrive whole and in order and that a data channel
-message comes back. It also turns the picture while streaming and checks that every frame after
-each turn reports it, including the frames that do not carry the extension.
-`crates/rork-stream/tests/relay.rs` runs a TURN server in the test process and checks that a
-relay-only session streams through it, that the direct path wins the race when it works, and
-that a relay-only session fails when its relay is unreachable. With `Sender::set_signaled_only`
-the test sender lets in packets only from candidates that signaling named, so a relay-only session
-reaches it only once the relayed candidate that `local_candidate` reported is passed to
-`Sender::add_remote_candidate`.
-
-`scripts/net-lab/turn.sh` runs the receiver through [coturn](https://github.com/coturn/coturn)
-in Docker, with the sender's address unreachable and with all UDP blocked, and prints the path,
-the first frame and the frame rate of each case. It fails when a case takes another path than
-expected or streams below 55 fps. `scripts/net-lab/nat64.sh` runs it on an IPv6-only network
-behind [TAYGA](http://www.litech.org/tayga/) and CoreDNS's dns64, directly and through each
-kind of relay. `scripts/net-lab/roam.sh` takes the media network away from a streaming client
-and gives it to another, which restart ICE when their addresses change, and fails when either
-ends on the wrong path or goes a second without a frame.
-
-## Demo
-
-Build the library and the test clips, then start the test sender and leave it running:
-
-```sh
-scripts/build-xcframework.sh
-scripts/make-test-video.sh            # needs ffmpeg with libx264
+scripts/build-xcframework.sh && scripts/make-test-video.sh
 cargo run --release -p test-sender -- --fps 30 build/sample-30fps.h264
-```
-
-`make-test-video.sh` renders a sample scene from `scripts/test-video`, a list that scrolls while
-two shapes cross it, as a 720×1566 portrait clip at 30 and 60 fps. An H.264 file carries no frame
-rate, so the test sender's `--fps` sets the pace and should match the clip. `--rotation 90`
-marks every frame as turned, so a receiver shows it upright by turning it 90 degrees clockwise.
-
-In a second terminal, generate the demo project with [Tuist](https://tuist.dev), which
-[mise](https://mise.jdx.dev) installs at the version `demo/mise.toml` and `demo/mise.lock` pin, and open it:
-
-```sh
 cd demo && mise install && mise exec -- tuist generate
 ```
 
-Run `RorkStreamDemo` on a simulator and tap Connect. The simulator reaches the test sender on the
-Mac at 127.0.0.1. The app posts its offer to `/offer` and shows the video. Each touch goes out on
-an unreliable data channel and comes back as an echo, which gives a round trip time. The launch
-arguments `-connect <URL> -touches YES -report-after <seconds>` run the session unattended and
-print its numbers as one `METRICS` line. `-turn <URL> -turn-username <name> -turn-credential
-<password>` adds a TURN server and `-relay-only YES` uses only it, such as the lab's coturn after
-`scripts/net-lab/turn.sh --keep`. When the device's network changes or the session reports
-`disconnected`, the app restarts ICE with a `PATCH` of a new offer to the session URL the test
-sender gave in `Location`, trying three times, and the `METRICS` line counts the restarts and
-the longest gap between frames.
+Then run `RorkStreamDemo` on a simulator and tap Connect. [Testing](docs/testing.md#demo) has
+the details.
 
-## Measured
+## Architecture
 
-On 2026-12-02, with Xcode 27.2 on an M5 Max, the sample clips at 2 Mbit/s, and the iOS 26.5
-simulator over loopback:
+```mermaid
+flowchart LR
+  SENDER["WebRTC sender"]
 
-| What | 30 fps | 60 fps |
-|---|---|---|
-| DTLS connected to the first decoded frame handed to the display layer | 17–28 ms | 17–31 ms |
-| Connect tap to that frame, including the HTTP offer and answer | 103–262 ms | 141–289 ms |
-| Frames decoded and handed to the display layer | 30.0 fps | 60.1 fps |
-| Average decode time per run | 2.0–2.3 ms | 1.7–2.0 ms |
-| Demo app CPU over 30 s, as one core's share | 22–23% | 33% |
-| Library CPU alone, in a macOS process receiving the same clip for 8 s | 3.1–3.2% | 4.2–4.4% |
-| Touch echo round trip, 92 of 92 messages in each run | 2–4 ms p50, 7–35 ms p95 | 1–3 ms p50, 3–38 ms p95 |
+  subgraph APP["iOS app"]
+    SIGNALING["Your signaling"]
 
-The Mac ran other heavy work during these runs, at a load average of 8 to 14, which slows the
-HTTP exchange with the local server most. Twelve cold launches alternated between the two rates,
-so both saw the same load.
+    subgraph SWIFT["RorkStream · Swift"]
+      SESSION["StreamSession"]
+      DECODER["H264Decoder<br/>VideoToolbox"]
+      VIEW["StreamVideoView"]
+    end
 
-| What | Size |
+    subgraph RUST["CRorkStream.xcframework · Rust"]
+      FFI["rork-stream-ffi<br/>C ABI"]
+      CORE["rork-stream<br/>ICE · DTLS-SRTP · SCTP<br/>TURN · NAT64"]
+    end
+  end
+
+  SESSION <--> SIGNALING
+  SIGNALING <-- "offer · answer" --> SENDER
+  SESSION <--> FFI <--> CORE
+  SENDER -- "video · data channels" --> CORE
+  SESSION --> DECODER --> VIEW
+```
+
+| Part | What it is |
 |---|---|
-| Added to the executable of a Release arm64 app, stripped | 4.47 MB |
-| Added to that app zipped | 2.29 MB |
+| `rork-stream` | The Rust library: the session, ICE, DTLS-SRTP, SCTP, TURN and NAT64, on str0m |
+| `rork-stream-ffi` | Its C ABI, built into `CRorkStream.xcframework` |
+| `RorkStream` | The Swift package: the session, a VideoToolbox decoder and a display view |
+| `test-sender` | A sender that loops an H.264 file, which the tests and the demo stream from |
 
-Nothing in the library holds the rate down. The session hands over every access unit as it
-completes, and the decoder and the view take each frame as it comes. The rate is the clip's and
-the test sender's. The offer allows H.264 up to level 5.2. str0m's default of 3.1 would tell a
-sender that honours it to stay near 24 fps at 720×1566.
+## How it works
 
-The sizes compare `demo/RorkStreamSizeLinked`, which calls every part of the package so the
-linker keeps all of it, with `demo/RorkStreamSizeEmpty`, which shows only text. Both are built
-with `xcodebuild -configuration Release -destination 'generic/platform=iOS'
-CODE_SIGNING_ALLOWED=NO`, their executables stripped with `strip -x` and their apps zipped with
-`zip -9`.
+The app creates a session, adds a video section and any data channels, and sends the offer
+through its own signaling. Once it applies the answer and starts the session, the Rust core
+gathers a candidate on each local address and allocates relays on any TURN servers. It then runs
+ICE as the controlling agent and finishes DTLS-SRTP. From there it turns RTP packets into
+complete H.264 access units on its own thread.
 
-The demo's CPU figure is the app's CPU time over 30 s of streaming, from `ps`. It includes
-decoding, which the simulator does in software inside the app (`H264SW.videocodec` is mapped
-into its process), and redrawing the numbers on screen. The library's own figure is `time` of a
-Rust process on macOS that ran a session against the test sender, with the Mac under other load
-at the time.
+After a gap in the packets, the core holds frames back until the next key frame and asks the
+sender for one, so every access unit it hands over decodes. The Swift layer decodes each one
+with VideoToolbox and puts it on an `AVSampleBufferDisplayLayer` for immediate display.
 
-## Not yet supported
+## Going deeper
 
-- **Server-reflexive candidates.** A `stun:` server is accepted and not used, because a sender
-  that answers checks learns the client's public address from them anyway.
-- **IPv6 relayed addresses.** A relay allocates an IPv4 address, which reaches senders with IPv4
-  candidates only.
-- **Audio playback.** Audio packets are received and dropped.
+- [`docs/swift.md`](docs/swift.md) covers the Swift API, decoding and display.
+- [`docs/rust.md`](docs/rust.md) covers the Rust API, with channels, relays, trickle ICE,
+  NAT64, ICE restart and rotation.
+- [`docs/building.md`](docs/building.md) explains the repository layout, building the
+  xcframework from source, and releasing.
+- [`docs/crypto.md`](docs/crypto.md) explains the crypto backend and why it uses the system's.
+- [`docs/testing.md`](docs/testing.md) covers the tests, the Docker network lab and the demo.
+- [`docs/measurements.md`](docs/measurements.md) lists latency, frame rate, CPU and size.
+- [`docs/limitations.md`](docs/limitations.md) lists what isn't supported yet.
+
+## License
+
+rork-stream is available under the [Apache License 2.0](./LICENSE).
