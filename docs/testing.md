@@ -31,6 +31,7 @@ ends on the wrong path or goes a second without a frame.
 Build the library and the test clips, then start the test sender and leave it running:
 
 ```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 scripts/build-xcframework.sh
 scripts/make-test-video.sh            # needs ffmpeg with libx264
 cargo run --release -p test-sender -- --fps 30 build/sample-30fps.h264

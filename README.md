@@ -53,7 +53,8 @@ product:
 ```
 
 Make an offer, send it to your sender, apply its answer and start. The delegate decodes each
-frame and shows it:
+frame and shows it, and asks the sender for a key frame when the decoder falls behind. Keep the
+session for as long as the stream plays, because releasing it stops the stream:
 
 ```swift
 import Foundation
@@ -62,10 +63,11 @@ import RorkStream
 final class Receiver: StreamSessionDelegate {
     private let decoder: H264Decoder
 
-    init(show: @escaping @MainActor (H264Decoder.Frame) -> Void) {
-        decoder = H264Decoder { frame in
-            Task { @MainActor in show(frame) }
-        }
+    init(session: StreamSession, show: @escaping @MainActor (H264Decoder.Frame) -> Void) {
+        decoder = H264Decoder(
+            output: { frame in Task { @MainActor in show(frame) } },
+            keyframeNeeded: { [weak session] in try? session?.requestKeyframe() }
+        )
     }
 
     func session(_ session: StreamSession, didReceive accessUnit: AccessUnit) {
@@ -78,11 +80,25 @@ final class Receiver: StreamSessionDelegate {
     func session(_ session: StreamSession, didReceive data: Data, on channel: StreamSession.Channel, binary: Bool) {}
 }
 
-let session = StreamSession()
-try session.addVideo()
-let answer = try await yourSignaling(session.createOffer())
-try session.applyAnswer(answer)
-try session.start(delegate: Receiver { videoView.enqueue($0.sampleBuffer) })
+@MainActor
+final class Player {
+    let view = StreamVideoView()
+    private var session: StreamSession?
+
+    func connect() async throws {
+        let session = StreamSession()
+        try session.addVideo()
+        let answer = try await yourSignaling(session.createOffer())
+        try session.applyAnswer(answer)
+        try session.start(delegate: Receiver(session: session) { [view] in view.enqueue($0.sampleBuffer) })
+        self.session = session
+    }
+
+    func disconnect() {
+        session?.stop()
+        session = nil
+    }
+}
 ```
 
 From Rust, depend on the `rork-stream` crate through Git, as [`docs/rust.md`](docs/rust.md) shows.
@@ -91,6 +107,7 @@ To try it without a sender of your own, run the demo app against the test sender
 repository. Build the library and the test clips, then start the sender and leave it running:
 
 ```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 scripts/build-xcframework.sh && scripts/make-test-video.sh
 cargo run --release -p test-sender -- --fps 30 build/sample-30fps.h264
 ```
@@ -140,12 +157,13 @@ flowchart TB
 
 ## How it works
 
-The app creates a session and adds a video section and any data channels. Creating the offer
-binds a socket on each local address and lists those host candidates in it, and the app sends
-the offer through its own signaling. Once it applies the answer and starts the session, the Rust
-core allocates relays on any TURN servers and reports them through `didGather`. It then runs ICE
-as the controlling agent and finishes DTLS-SRTP. From there it turns RTP packets into
-complete H.264 access units on its own thread.
+The app creates a session and adds a video section and any data channels. Unless the session is
+relay-only, creating the offer binds a socket on each local address and lists those host
+candidates in it. The app sends the offer through its own signaling and applies the answer.
+When it starts the session, the Rust core runs the ICE checks as the controlling agent. At the
+same time it allocates relays on any TURN servers, adds each to the checks and reports it through
+`didGather`. Once a pair works, the core finishes DTLS-SRTP, and from then on it turns RTP
+packets into complete H.264 access units on its own thread.
 
 After a gap in the packets, the core holds frames back until the next key frame and asks the
 sender for one, so every access unit it hands over decodes. The Swift layer decodes each one
