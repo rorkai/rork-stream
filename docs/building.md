@@ -5,7 +5,7 @@
 | Path | What it is |
 |---|---|
 | `crates/rork-stream` | The client library's Rust API |
-| `crates/rork-stream-ffi` | The C ABI (`include/rork_stream.h`), built as the static library in the xcframework |
+| `crates/rork-stream-ffi` | The C ABI (`include/rork_stream.h`), a Rust library that `scripts/build-xcframework.sh` builds as the xcframework's static library |
 | `crates/test-sender` | The sender the tests and the demo stream from: an ICE-lite peer that loops an H.264 file and echoes data channel messages |
 | `Package.swift`, `Sources/` | `RorkStream`, the Swift package: the session, a VideoToolbox decoder and a display view |
 | `scripts/build-xcframework.sh` | Builds the library from source into `build/CRorkStream.xcframework` |

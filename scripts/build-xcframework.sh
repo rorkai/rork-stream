@@ -2,6 +2,10 @@
 # Builds the C ABI crate, rork-stream-ffi, for iOS devices and the Apple silicon simulator and
 # packs it with its C header into build/CRorkStream.xcframework, which Package.swift links.
 #
+# The crate is a Rust library in its manifest, so Rust callers can depend on it. This script asks
+# for a static library instead. Building both from one crate type list turns LTO off for the
+# static library, which then grows from 12 MB to 93 MB.
+#
 # Needs Xcode, rustup and the two targets:
 #   rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 set -eu
@@ -21,7 +25,10 @@ export PATH="$shim:$PATH"
 
 targets="aarch64-apple-ios aarch64-apple-ios-sim"
 for target in $targets; do
-    cargo build --manifest-path "$root/Cargo.toml" --release -p rork-stream-ffi --target "$target"
+    cargo rustc --manifest-path "$root/Cargo.toml" --release -p rork-stream-ffi --target "$target" \
+        --crate-type staticlib
+    mkdir -p "$out/lib/$target"
+    cp "$target_dir/$target/release/librork_stream_ffi.a" "$out/lib/$target/librork_stream.a"
 done
 
 rm -rf "$out/CRorkStream.xcframework" "$out/headers"
@@ -30,7 +37,7 @@ cp "$root/crates/rork-stream-ffi/include/rork_stream.h" "$out/headers/CRorkStrea
 cat > "$out/headers/CRorkStream/module.modulemap" <<'MAP'
 module CRorkStream {
     header "rork_stream.h"
-    link "rork_stream_ffi"
+    link "rork_stream"
     link framework "Security"
     export *
 }
@@ -38,7 +45,7 @@ MAP
 
 set --
 for target in $targets; do
-    set -- "$@" -library "$target_dir/$target/release/librork_stream_ffi.a" -headers "$out/headers"
+    set -- "$@" -library "$out/lib/$target/librork_stream.a" -headers "$out/headers"
 done
 xcodebuild -create-xcframework "$@" -output "$out/CRorkStream.xcframework"
 echo "built $out/CRorkStream.xcframework"
