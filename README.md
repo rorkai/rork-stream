@@ -101,29 +101,27 @@ the details.
 ## Architecture
 
 ```mermaid
-flowchart LR
+flowchart TB
   SENDER["WebRTC sender"]
 
   subgraph APP["iOS app"]
     SIGNALING["Your signaling"]
 
     subgraph SWIFT["RorkStream · Swift"]
-      SESSION["StreamSession"]
-      DECODER["H264Decoder<br/>VideoToolbox"]
-      VIEW["StreamVideoView"]
+      direction LR
+      SESSION["StreamSession"] --> DECODER["H264Decoder<br/>VideoToolbox"] --> VIEW["StreamVideoView"]
     end
 
     subgraph RUST["CRorkStream.xcframework · Rust"]
-      FFI["rork-stream-ffi<br/>C ABI"]
-      CORE["rork-stream<br/>ICE · DTLS-SRTP · SCTP<br/>TURN · NAT64"]
+      direction LR
+      FFI["rork-stream-ffi<br/>C ABI"] <--> CORE["rork-stream<br/>ICE · DTLS-SRTP · SCTP · TURN · NAT64"]
     end
   end
 
-  SESSION <--> SIGNALING
-  SIGNALING <-- "offer · answer" --> SENDER
-  SESSION <--> FFI <--> CORE
+  SENDER <-- "offer · answer" --> SIGNALING
+  SIGNALING <--> SESSION
+  SESSION <--> FFI
   SENDER -- "video · data channels" --> CORE
-  SESSION --> DECODER --> VIEW
 ```
 
 | Part | What it is |
