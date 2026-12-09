@@ -261,7 +261,7 @@ final class StreamModel {
         inputOpen = true
     }
 
-    fileprivate func show(_ frame: H264Decoder.Frame, attempt id: Int) {
+    fileprivate func show(_ frame: VideoDecoder.Frame, attempt id: Int) {
         guard id == attempt, let videoView else { return }
         if let format = CMSampleBufferGetFormatDescription(frame.sampleBuffer) {
             let dimensions = CMVideoFormatDescriptionGetDimensions(format)
@@ -376,14 +376,14 @@ func milliseconds(_ duration: Duration) -> Double {
 /// actor, tagged with the attempt they belong to.
 private final class Receiver: StreamSessionDelegate, @unchecked Sendable {
     private weak var model: StreamModel?
-    private let decoder: H264Decoder
+    private let decoder: VideoDecoder
     private let attempt: Int
 
     @MainActor
     init(model: StreamModel, session: StreamSession, attempt: Int) {
         self.model = model
         self.attempt = attempt
-        decoder = H264Decoder(
+        decoder = VideoDecoder(
             output: { [weak model] frame in
                 Task { @MainActor in model?.show(frame, attempt: attempt) }
             },

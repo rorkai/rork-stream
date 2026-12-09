@@ -2,7 +2,9 @@
 //! `test-sender`, and prints what happened.
 //!
 //! Usage: `receive <http://host:port/offer> [--turn URL USER PASSWORD]... [--relay-only]
-//! [--loopback] [--seconds N] [--reconnect]`.
+//! [--loopback] [--seconds N] [--reconnect] [--h265]`.
+//!
+//! With `--h265` the offer puts H.265 ahead of H.264, and the sender picks which one it sends.
 //!
 //! With `--reconnect` it restarts ICE through a `PATCH` to the session URL from the answer's
 //! `Location` when the host's addresses change or the session reports `Disconnected`, as an app
@@ -47,6 +49,7 @@ fn main() {
     let mut interfaces = Interfaces::All;
     let mut seconds = 5;
     let mut reconnect = false;
+    let mut offer_h265 = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--turn" => {
@@ -60,6 +63,7 @@ fn main() {
             "--relay-only" => relay_only = true,
             "--loopback" => interfaces = Interfaces::Loopback,
             "--reconnect" => reconnect = true,
+            "--h265" => offer_h265 = true,
             "--seconds" => {
                 seconds = args
                     .next()
@@ -71,12 +75,16 @@ fn main() {
     }
     let Some(url) = url else {
         eprintln!(
-            "usage: receive <http://host:port/offer> [--turn URL USER PASSWORD]... [--relay-only] [--loopback] [--seconds N] [--reconnect]"
+            "usage: receive <http://host:port/offer> [--turn URL USER PASSWORD]... [--relay-only] [--loopback] [--seconds N] [--reconnect] [--h265]"
         );
         std::process::exit(2);
     };
 
-    let session = Session::new(Config { interfaces, relay_only });
+    let session = Session::new(Config {
+        interfaces,
+        relay_only,
+        offer_h265,
+    });
     for server in servers {
         session.add_ice_server(server);
     }

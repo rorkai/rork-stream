@@ -27,6 +27,9 @@ extern "C" {
 #define RORK_STREAM_PATH_RELAY_TCP 3
 #define RORK_STREAM_PATH_RELAY_TLS 4
 
+#define RORK_STREAM_CODEC_H264 0
+#define RORK_STREAM_CODEC_H265 1
+
 #define RORK_STREAM_STATE_CHECKING 1
 #define RORK_STREAM_STATE_ICE_CONNECTED 2
 #define RORK_STREAM_STATE_CONNECTED 3
@@ -43,9 +46,10 @@ typedef struct RorkStreamSession RorkStreamSession;
 typedef struct RorkStreamCallbacks {
     void *context;
     void (*on_state)(void *context, int32_t state);
-    // rotation is the clockwise turn in degrees, 0, 90, 180 or 270, that shows the picture upright.
-    void (*on_video)(void *context, const uint8_t *data, size_t len, uint64_t rtp_time, bool keyframe,
-                     int32_t rotation);
+    // codec is the RORK_STREAM_CODEC_* format the answer chose. rotation is the clockwise turn in
+    // degrees, 0, 90, 180 or 270, that shows the picture upright.
+    void (*on_video)(void *context, int32_t codec, const uint8_t *data, size_t len, uint64_t rtp_time,
+                     bool keyframe, int32_t rotation);
     void (*on_channel_open)(void *context, int32_t channel);
     void (*on_channel_close)(void *context, int32_t channel);
     void (*on_channel_data)(void *context, int32_t channel, const uint8_t *data, size_t len, bool binary);
@@ -58,8 +62,11 @@ typedef struct RorkStreamCallbacks {
     void (*on_local_candidate)(void *context, const char *candidate, const char *mid);
 } RorkStreamCallbacks;
 
-// With relay_only the session uses only candidates relayed by the TURN servers it is given.
-RorkStreamSession *rork_stream_session_new(int32_t interfaces, bool relay_only);
+// With relay_only the session uses only candidates relayed by the TURN servers it is given. With
+// offer_h265 the video section offers H.265 ahead of H.264. str0m 0.26 ends an H.265 access unit
+// where a fragmented NAL unit ends, so offer it only to senders that end each picture with its only
+// slice.
+RorkStreamSession *rork_stream_session_new(int32_t interfaces, bool relay_only, bool offer_h265);
 void rork_stream_session_free(RorkStreamSession *session);
 // The text of the last error on the calling thread, kept per thread like errno.
 const char *rork_stream_session_last_error(const RorkStreamSession *session);

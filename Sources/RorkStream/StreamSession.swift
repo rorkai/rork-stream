@@ -1,8 +1,8 @@
 import Foundation
 import CRorkStream
 
-/// A receive-only WebRTC session that offers, applies the answer and receives H.264 video and
-/// data channel messages.
+/// A receive-only WebRTC session that offers, applies the answer and receives H.265 or H.264
+/// video and data channel messages.
 ///
 /// Add the media sections and data channels in the order the remote side expects, create the
 /// offer, send it over your own signaling, apply the answer and start. The delegate is called on
@@ -68,9 +68,15 @@ public final class StreamSession: @unchecked Sendable {
     ///   - interfaces: The local addresses to gather host candidates on.
     ///   - relayOnly: Whether to use only candidates relayed by the TURN servers added with
     ///     ``addICEServer(url:username:credential:)``, as after the direct path failed.
-    public init(interfaces: Interfaces = .all, relayOnly: Bool = false) {
+    ///   - offersH265: Whether the video section offers H.265 ahead of H.264. The order states a
+    ///     preference, and the sender's answer picks the format, so read it from each access
+    ///     unit's ``AccessUnit/codec``. Without it the section offers H.264 alone. An H.265 picture
+    ///     with any NAL unit after a fragmented one, such as a second slice or a suffix SEI, arrives
+    ///     in parts, so turn it on for senders that end each picture with its only slice, as
+    ///     libwebrtc does with VideoToolbox.
+    public init(interfaces: Interfaces = .all, relayOnly: Bool = false, offersH265: Bool = false) {
         let value = interfaces == .loopback ? RORK_STREAM_INTERFACES_LOOPBACK : RORK_STREAM_INTERFACES_ALL
-        handle = rork_stream_session_new(Int32(value), relayOnly)
+        handle = rork_stream_session_new(Int32(value), relayOnly, offersH265)
         self.relayOnly = relayOnly
     }
 
@@ -94,7 +100,8 @@ public final class StreamSession: @unchecked Sendable {
         try call { rork_stream_session_add_ice_server(handle, url, username, credential) }
     }
 
-    /// Adds the receive-only H.264 video section.
+    /// Adds the receive-only video section, which offers H.265 ahead of H.264 when the session
+    /// was created with `offersH265`.
     ///
     /// - Throws: ``Failure`` after the offer or when the session already has video.
     public func addVideo() throws {
@@ -218,10 +225,11 @@ public final class StreamSession: @unchecked Sendable {
             guard let session = box.session, let state = State(rawValue: state) else { return }
             box.delegate.session(session, didChange: state)
         }
-        callbacks.on_video = { context, data, length, rtpTime, keyframe, rotation in
+        callbacks.on_video = { context, codec, data, length, rtpTime, keyframe, rotation in
             let box = Unmanaged<CallbackBox>.fromOpaque(context!).takeUnretainedValue()
             guard let session = box.session, let data else { return }
             let unit = AccessUnit(
+                codec: codec == RORK_STREAM_CODEC_H265 ? .h265 : .h264,
                 annexB: Data(bytes: data, count: length),
                 rtpTime: rtpTime,
                 isKeyframe: keyframe,
@@ -309,32 +317,52 @@ public final class StreamSession: @unchecked Sendable {
     }
 }
 
-/// One H.264 access unit as it arrived.
+/// One access unit as it arrived.
 public struct AccessUnit: Sendable {
+    /// The coding format the answer chose.
+    public let codec: VideoCodec
     /// The NAL units, each after a four-byte start code.
     public let annexB: Data
     /// The RTP timestamp on the 90 kHz clock, extended so it never wraps.
     public let rtpTime: UInt64
-    /// Whether the access unit holds an IDR picture.
+    /// Whether the access unit holds a picture that decoding can start from, an IDR picture in
+    /// H.264 and an IRAP picture in H.265. When the session resumes at an H.265 CRA or BLA picture
+    /// it drops the RASL pictures that lead it, because they may refer to pictures before it.
     public let isKeyframe: Bool
     /// How far to turn the picture clockwise to show it upright. The sender sets it with the
     /// video orientation header extension and need not repeat it, so it is the last value the
     /// sender gave for the RTP stream, and ``VideoRotation/upright`` until it gives one.
     public let rotation: VideoRotation
 
-    /// Creates an access unit, as for feeding ``H264Decoder`` from another source.
+    /// Creates an access unit, as for feeding ``VideoDecoder`` from another source.
     ///
     /// - Parameters:
+    ///   - codec: The coding format of the NAL units.
     ///   - annexB: The NAL units, each after a start code.
     ///   - rtpTime: The timestamp on the 90 kHz clock.
-    ///   - isKeyframe: Whether it holds an IDR picture.
+    ///   - isKeyframe: Whether decoding can start from it.
     ///   - rotation: The clockwise turn that shows the picture upright.
-    public init(annexB: Data, rtpTime: UInt64, isKeyframe: Bool, rotation: VideoRotation = .upright) {
+    public init(
+        codec: VideoCodec = .h264,
+        annexB: Data,
+        rtpTime: UInt64,
+        isKeyframe: Bool,
+        rotation: VideoRotation = .upright,
+    ) {
+        self.codec = codec
         self.annexB = annexB
         self.rtpTime = rtpTime
         self.isKeyframe = isKeyframe
         self.rotation = rotation
     }
+}
+
+/// A video coding format the session offers.
+public enum VideoCodec: Sendable {
+    /// H.264, ITU-T H.264.
+    case h264
+    /// H.265, also called HEVC, ITU-T H.265.
+    case h265
 }
 
 /// How far to turn a picture clockwise to show it upright, with the degrees as the raw value.

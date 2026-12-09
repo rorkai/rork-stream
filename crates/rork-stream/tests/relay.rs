@@ -159,6 +159,7 @@ fn stream_through(url: &str, relay_only: bool) -> (Vec<Path>, usize) {
     let session = Session::new(Config {
         interfaces: Interfaces::Loopback,
         relay_only,
+        offer_h265: false,
     });
     session.add_ice_server(IceServer {
         url: url.into(),
@@ -208,6 +209,7 @@ fn a_relay_only_session_fails_once_its_relay_is_unreachable() {
     let session = Session::new(Config {
         interfaces: Interfaces::Loopback,
         relay_only: true,
+        offer_h265: false,
     });
     session.add_ice_server(IceServer {
         url: format!("turn:{address}"),
@@ -263,6 +265,7 @@ fn an_ice_restart_moves_a_running_session_onto_the_relay() {
     let session = Session::new(Config {
         interfaces: Interfaces::Loopback,
         relay_only: false,
+        offer_h265: false,
     });
     session.add_ice_server(IceServer {
         url: format!("turn:{}", relay.address),
@@ -312,6 +315,7 @@ fn candidates_missing_from_the_offers_are_reported() {
     let session = Session::new(Config {
         interfaces: Interfaces::Loopback,
         relay_only: false,
+        offer_h265: false,
     });
     session.add_ice_server(IceServer {
         url: format!("turn:{}", relay.address),
@@ -370,6 +374,7 @@ fn relay_only_reaches_a_peer_that_admits_only_signaled_candidates() {
     let session = Session::new(Config {
         interfaces: Interfaces::Loopback,
         relay_only: true,
+        offer_h265: false,
     });
     session.add_ice_server(IceServer {
         url: format!("turn:{}", relay.address),

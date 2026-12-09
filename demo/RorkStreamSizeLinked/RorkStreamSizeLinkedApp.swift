@@ -24,7 +24,7 @@ struct RorkStreamSizeLinkedApp: App {
         }
         try? session.requestKeyframe()
         session.stop()
-        let decoder = H264Decoder { _ in }
+        let decoder = VideoDecoder { _ in }
         decoder.decode(AccessUnit(annexB: Data(), rtpTime: 0, isKeyframe: true))
         _ = StreamVideoView(frame: .zero)
         return "linked"
