@@ -20,7 +20,8 @@ cargo test
 ```
 
 The workspace builds on macOS and Linux. On Apple targets the crypto backend compiles a Swift
-bridge with the first `swiftc` on `PATH`, which has to be Xcode's.
+bridge with the first `swiftc` on `PATH`, which has to be Xcode's. A toolchain installed with
+swiftly fails there with `unknown argument: '-target-arch-variant'`.
 
 ## Build the xcframework
 

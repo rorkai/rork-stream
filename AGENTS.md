@@ -27,7 +27,4 @@ xcodebuild -workspace demo/RorkStreamDemo.xcworkspace -scheme RorkStreamDemo \
   -destination 'generic/platform=iOS Simulator' build
 ```
 
-- On macOS the crypto backend compiles a Swift bridge with the first `swiftc` on `PATH`, so Xcode's toolchain has to come first. A toolchain installed with swiftly fails with `unknown argument: '-target-arch-variant'`.
-- `scripts/build-xcframework.sh` writes `build/CRorkStream.xcframework`, which `Package.swift` links in a checkout. A release downloads the prebuilt one instead.
-- Releases come only from the Release workflow, which runs `scripts/release.sh`.
-- [docs/testing.md](docs/testing.md) covers the network lab scripts, which need Docker, and the demo with its test sender.
+[docs/building.md](docs/building.md) explains the layout, the toolchain the crypto bridge needs on macOS, the xcframework and releases, signed ones included. [docs/testing.md](docs/testing.md) covers the network lab, which needs Docker, and the demo with its test sender.
