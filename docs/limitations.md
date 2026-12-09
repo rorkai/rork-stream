@@ -13,6 +13,10 @@
 - **H.265 aggregation with PACI.** str0m 0.26 drops the NAL unit header of a PACI packet's
   payload (RFC 7798 section 4.4.4), so such a picture does not decode. libwebrtc does not send
   PACI.
+- **H.264 parameter sets apart from the IDR picture.** After a gap or a new RTP stream the
+  session drops every access unit before the next key frame, and it keeps the H.265 parameter
+  sets among them but not the H.264 ones. An H.264 sender has to put its SPS and PPS in the IDR
+  picture's access unit, as libwebrtc does (2026-12-09).
 - **Parameter sets in the answer.** The decoder reads the parameter sets from the stream, so a
   sender that gives them only in `sprop-parameter-sets`, or `sprop-vps`, `sprop-sps` and
   `sprop-pps`, shows no picture. libwebrtc sends them before every key frame.
