@@ -4,13 +4,14 @@ use std::net::UdpSocket;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use rork_stream::{Config, Handler, Interfaces, Session, State, VideoFrame};
+use rork_stream::{Config, Handler, Interfaces, Session, State, VideoCodec, VideoFrame};
 use test_sender::{Sender, Video};
 
 enum Seen {
     State(State),
     Frame {
         index: u8,
+        codec: VideoCodec,
         keyframe: bool,
         len: usize,
         rotation: u16,
@@ -29,6 +30,7 @@ impl Handler for Collect {
     fn video(&mut self, frame: VideoFrame<'_>) {
         let _ = self.0.send(Seen::Frame {
             index: frame.data[6],
+            codec: frame.codec,
             keyframe: frame.keyframe,
             len: frame.data.len(),
             rotation: frame.rotation,
@@ -51,6 +53,7 @@ fn receives_video_and_echoes_input() {
     let session = Session::new(Config {
         interfaces: Interfaces::Loopback,
         relay_only: false,
+        offer_h265: true,
     });
     session.add_video().unwrap();
     session.add_audio().unwrap();
@@ -75,9 +78,18 @@ fn receives_video_and_echoes_input() {
             Ok(Seen::State(State::Connected)) => connected = true,
             Ok(Seen::State(_)) => {}
             Ok(Seen::Frame {
-                index, keyframe, len, ..
+                index,
+                codec,
+                keyframe,
+                len,
+                ..
             }) => {
                 first_frame.get_or_insert_with(|| started.elapsed());
+                assert_eq!(
+                    codec,
+                    VideoCodec::H264,
+                    "an H.264 sender streams H.264 to an offer led by H.265"
+                );
                 assert_eq!(len, frame_size + 7, "frame {index} arrived whole");
                 frames.push((index, keyframe));
             }
@@ -141,6 +153,7 @@ fn stream_with_trickled_candidates(when: Trickle) -> usize {
     let session = Session::new(Config {
         interfaces: Interfaces::Loopback,
         relay_only: false,
+        offer_h265: false,
     });
     session.add_video().unwrap();
     let offer = session.create_offer().unwrap();
@@ -185,6 +198,7 @@ fn a_candidate_for_another_answer_is_never_checked() {
     let session = Session::new(Config {
         interfaces: Interfaces::Loopback,
         relay_only: false,
+        offer_h265: false,
     });
     session.add_video().unwrap();
     let offer = session.create_offer().unwrap();
@@ -214,6 +228,7 @@ fn candidates_that_come_before_the_restart_answer_reach_the_restarted_transport(
     let session = Session::new(Config {
         interfaces: Interfaces::Loopback,
         relay_only: false,
+        offer_h265: false,
     });
     session.add_video().unwrap();
     let offer = session.create_offer().unwrap();
@@ -250,6 +265,7 @@ impl Handler for StopsOnClose {
     fn video(&mut self, frame: VideoFrame<'_>) {
         let _ = self.seen.send(Seen::Frame {
             index: frame.data[6],
+            codec: frame.codec,
             keyframe: frame.keyframe,
             len: frame.data.len(),
             rotation: frame.rotation,
@@ -267,6 +283,7 @@ fn a_handler_stops_the_session_while_another_thread_waits_in_stop() {
     let session = Arc::new(Session::new(Config {
         interfaces: Interfaces::Loopback,
         relay_only: false,
+        offer_h265: false,
     }));
     session.add_video().unwrap();
     let offer = session.create_offer().unwrap();
@@ -325,6 +342,7 @@ fn start_session(sender: &Sender) -> (Session, mpsc::Receiver<Seen>) {
     let session = Session::new(Config {
         interfaces: Interfaces::Loopback,
         relay_only: false,
+        offer_h265: false,
     });
     session.add_video().unwrap();
     let offer = session.create_offer().unwrap();
@@ -430,6 +448,7 @@ fn an_announced_channel_leaves_negotiated_streams_alone() {
     let session = Session::new(Config {
         interfaces: Interfaces::Loopback,
         relay_only: false,
+        offer_h265: false,
     });
     session.add_video().unwrap();
     let announced = session.add_channel("announced", true, None).unwrap();
@@ -481,6 +500,7 @@ fn the_offer_keeps_the_order_sections_were_added_in() {
     let session = Session::new(Config {
         interfaces: Interfaces::Loopback,
         relay_only: false,
+        offer_h265: false,
     });
     assert!(session.create_offer().is_err(), "an empty session has nothing to offer");
     session.add_channel("announced", true, None).unwrap();
@@ -504,6 +524,7 @@ fn a_refused_answer_leaves_the_session_offered() {
     let session = Session::new(Config {
         interfaces: Interfaces::Loopback,
         relay_only: false,
+        offer_h265: false,
     });
     session.add_video().unwrap();
     session.add_negotiated_channel("control", 1, true, None).unwrap();
@@ -512,6 +533,7 @@ fn a_refused_answer_leaves_the_session_offered() {
     let other = Session::new(Config {
         interfaces: Interfaces::Loopback,
         relay_only: false,
+        offer_h265: false,
     });
     other.add_audio().unwrap();
     let misfit = sender.answer(&other.create_offer().unwrap()).unwrap();

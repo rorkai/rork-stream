@@ -3,7 +3,7 @@
 # rork-stream
 
 **Receive-only WebRTC for iOS, in Rust.**<br>
-Live H.264 video and data channels from any WebRTC sender, decoded with VideoToolbox.
+Live H.264 or H.265 video and data channels from any WebRTC sender, decoded with VideoToolbox.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/rorkai/rork-stream/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/rorkai/rork-stream/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/rorkai/rork-stream?label=release&style=flat-square)](https://github.com/rorkai/rork-stream/releases)
@@ -31,8 +31,10 @@ sender exchanges them.
 
 ## Features
 
-- **H.264 video**, decoded with VideoToolbox, in hardware where the device has a decoder. After
-  a lost packet the session asks for a key frame, so every frame it hands over decodes.
+- **H.264 and H.265 video**, decoded with VideoToolbox, in hardware where the device has a
+  decoder. A session can offer H.265 ahead of H.264, so a sender that has both can send the
+  smaller frames. After a lost packet the session asks for a key frame, so every frame it hands over
+  decodes.
 - **Data channels** over SCTP, reliable or not, announced in band or negotiated by both sides.
 - **Any network path.** Media comes straight over UDP, or through TURN over UDP, TCP or TLS,
   raced against the direct path.
@@ -49,7 +51,7 @@ Add the package in Xcode by its URL, or in `Package.swift`, and depend on the `R
 product:
 
 ```swift
-.package(url: "https://github.com/rorkai/rork-stream", from: "0.4.0"),
+.package(url: "https://github.com/rorkai/rork-stream", from: "0.5.0"),
 ```
 
 Make an offer, send it to your sender, apply its answer and start. The delegate decodes each
@@ -61,10 +63,10 @@ import Foundation
 import RorkStream
 
 final class Receiver: StreamSessionDelegate {
-    private let decoder: H264Decoder
+    private let decoder: VideoDecoder
 
-    init(session: StreamSession, show: @escaping @MainActor (H264Decoder.Frame) -> Void) {
-        decoder = H264Decoder(
+    init(session: StreamSession, show: @escaping @MainActor (VideoDecoder.Frame) -> Void) {
+        decoder = VideoDecoder(
             output: { frame in Task { @MainActor in show(frame) } },
             keyframeNeeded: { [weak session] in try? session?.requestKeyframe() }
         )
@@ -132,7 +134,7 @@ flowchart TB
 
     subgraph SWIFT["RorkStream · Swift"]
       direction LR
-      SESSION["StreamSession"] --> DECODER["H264Decoder<br/>VideoToolbox"] --> VIEW["StreamVideoView"]
+      SESSION["StreamSession"] --> DECODER["VideoDecoder<br/>VideoToolbox"] --> VIEW["StreamVideoView"]
     end
 
     subgraph RUST["CRorkStream.xcframework · Rust"]
@@ -163,7 +165,7 @@ candidates in it. The app sends the offer through its own signaling and applies 
 When it starts the session, the Rust core runs the ICE checks as the controlling agent. At the
 same time it allocates relays on any TURN servers, adds each to the checks and reports it through
 `didGather`. Once a pair works, the core finishes DTLS-SRTP, and from then on it turns RTP
-packets into complete H.264 access units on its own thread.
+packets into complete H.264 or H.265 access units on its own thread.
 
 After a gap in the packets, the core holds frames back until the next key frame and asks the
 sender for one, so every access unit it hands over decodes. The Swift layer decodes each one

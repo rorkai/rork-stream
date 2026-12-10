@@ -31,6 +31,26 @@ into its process), and redrawing the numbers on screen. The library's own figure
 Rust process on macOS that ran a session against the test sender, with the Mac under other load
 at the time.
 
+## H.265 against H.264
+
+On 2026-12-09 a libwebrtc sender that streams a cloud iOS simulator at 900×1962 sent the same
+swipes through a TURN relay over UDP, with a 14 ms round trip, to an iOS 26.5 simulator. Three
+rounds alternated the two codecs, 25 taps and 12 swipes each.
+
+| What | H.264 | H.265 |
+|---|---|---|
+| Frame arrival after its capture time, above the run's fastest frame, median | 15.2 ms | 10.1 ms |
+| The same at p90 | 65.8 ms | 36.6 ms |
+| The same at p99 | 120 ms | 84 ms |
+| Access unit size, median and largest | 4.1 KB, 68.5 KB | 1.7 KB, 44 KB |
+| Touch sent to its frame handed to the display layer, median | 156 ms | 153 ms |
+| Frames per second while the picture moves | 27.2 | 26.9 |
+
+Chrome showed where the difference comes from. Its timing frames from the same sender took 22 ms
+to encode in H.264 and 13 ms in H.265, and an H.264 frame waited up to 31 ms in the sender's
+pacer, while an H.265 frame did not wait. With both clients on H.265 at once, the library
+received each frame within 11 ms of Chrome, and half of them within 0.3 ms.
+
 ## Size
 
 The sizes compare `demo/RorkStreamSizeLinked`, which calls every part of the package so the

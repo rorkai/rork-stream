@@ -14,6 +14,7 @@ use mio::{Events, Interest, Poll, Token, Waker};
 use str0m::change::{SdpAnswer, SdpApi, SdpPendingOffer};
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::config::DtlsVersion;
+use str0m::format::Codec;
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::rtp::{Ssrc, VideoOrientation};
@@ -21,6 +22,7 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 use crate::nat64::Prefix;
 use crate::net::{self, Interfaces};
+use crate::recovery::{Admit, Recovery};
 use crate::relay::{Delivery, Relay, RelayTransport, ServerUrl};
 
 const WAKER: Token = Token(usize::MAX);
@@ -49,6 +51,14 @@ const H264_FORMATS: [(u8, u8, bool, u32); 7] = [
 /// 45×98, or 4,410, so it needs a higher level at any frame rate.
 const H264_LEVEL: u32 = 0x34;
 
+/// The H.265 payload type the session offers and its retransmission payload type, the numbers
+/// str0m 0.26 gives H.265 by default.
+const H265_FORMAT: (u8, u8) = (102, 103);
+
+/// The H.265 Main profile, main tier and level 6.0 (`level-id` 180, ITU-T H.265 annex A), which
+/// is what Chrome offers.
+const H265_PROFILE_TIER_LEVEL: (u8, u8, u8) = (1, 0, 180);
+
 /// How long `stop` lets the closing messages go out before it gives up on them.
 const CLOSE_DRAIN: Duration = Duration::from_millis(200);
 
@@ -61,6 +71,13 @@ pub struct Config {
     /// section 4.2.1). A caller turns it on to reconnect through a relay after the direct path
     /// failed, and it hides the local addresses from the peer.
     pub relay_only: bool,
+    /// Whether the video section offers H.265 ahead of H.264. The order states a preference, and
+    /// the sender's answer picks the format, so read it from each frame's `codec`. Without it the
+    /// section offers H.264 alone. str0m 0.26 ends an H.265 access unit where a fragmented NAL unit
+    /// ends, so a picture with any NAL unit after a fragmented one, such as a second slice or a
+    /// suffix SEI, arrives in parts. Turn it on for senders that end each picture with its only
+    /// slice, as libwebrtc does with VideoToolbox.
+    pub offer_h265: bool,
 }
 
 /// A TURN or STUN server as given in an `RTCIceServer` (W3C WebRTC section 4.2.1).
@@ -102,14 +119,29 @@ pub enum State {
     Failed = 6,
 }
 
-/// One H.264 access unit, ready for a decoder.
+/// A video coding format the session offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VideoCodec {
+    /// H.264, ITU-T H.264.
+    H264 = 0,
+    /// H.265, also called HEVC, ITU-T H.265.
+    H265 = 1,
+}
+
+/// One access unit, ready for a decoder.
 #[derive(Debug)]
 pub struct VideoFrame<'a> {
-    /// The NAL units in Annex B form, each after a four-byte start code (ITU-T H.264 Annex B).
+    /// The coding format the answer chose, which says how to read `data`.
+    pub codec: VideoCodec,
+    /// The NAL units in Annex B form, each after a four-byte start code (ITU-T H.264 and H.265
+    /// Annex B).
     pub data: &'a [u8],
     /// The RTP timestamp on the 90 kHz clock, extended to 64 bits so it never wraps.
     pub rtp_time: u64,
-    /// Whether the access unit holds an IDR picture.
+    /// Whether the access unit holds a picture that decoding can start from, an IDR picture in
+    /// H.264 and an IRAP picture in H.265. When the session resumes at an H.265 CRA picture it
+    /// drops the RASL pictures that lead it, because they may refer to pictures before it.
     pub keyframe: bool,
     /// How far to turn the picture clockwise to show it upright, as 0, 90, 180 or 270 degrees.
     /// It comes from the sender's video orientation header extension (3GPP TS 26.114 section
@@ -277,6 +309,13 @@ impl Session {
     /// Creates a session that has not offered anything yet.
     pub fn new(config: Config) -> Session {
         let mut builder = Rtc::builder().clear_codecs().set_dtls_version(DtlsVersion::Auto);
+        if config.offer_h265 {
+            let (pt, resend) = H265_FORMAT;
+            let (profile, tier, level) = H265_PROFILE_TIER_LEVEL;
+            builder
+                .codec_config()
+                .add_h265(pt.into(), Some(resend.into()), profile, tier, level);
+        }
         for (pt, resend, mode, profile) in H264_FORMATS {
             builder
                 .codec_config()
@@ -318,7 +357,8 @@ impl Session {
         self.ice_servers.lock().unwrap().clone()
     }
 
-    /// Adds a receive-only H.264 video section to the offer. A session takes one.
+    /// Adds a receive-only video section to the offer, with H.265 ahead of H.264 when
+    /// [`Config::offer_h265`] is on. A session takes one.
     pub fn add_video(&self) -> Result<(), Error> {
         self.with_unoffered(|setup| {
             if setup.sections.iter().any(|s| matches!(s, Section::Video)) {
@@ -723,7 +763,7 @@ struct Loop {
     restart: Option<PendingRestart>,
     video: Option<Mid>,
     channels: Vec<ChannelId>,
-    awaiting_keyframe: bool,
+    recovery: Recovery,
     last_keyframe_request: Option<Instant>,
     rotation: Rotation,
     state: Option<State>,
@@ -773,7 +813,7 @@ impl Loop {
             inbox,
             video: setup.video,
             channels: setup.channels,
-            awaiting_keyframe: true,
+            recovery: Recovery::new(),
             last_keyframe_request: None,
             rotation: Rotation::default(),
             state: None,
@@ -1243,19 +1283,31 @@ impl Loop {
                     .stream_rx_by_mid(data.mid, data.rid)
                     .map(|stream| stream.ssrc());
                 let rotation = self.rotation.follow(source, data.ext_vals.video_orientation);
+                let codec = match data.params.spec().codec {
+                    Codec::H265 => VideoCodec::H265,
+                    _ => VideoCodec::H264,
+                };
                 let keyframe = data.is_keyframe();
-                if !data.contiguous {
-                    self.awaiting_keyframe = true;
-                }
-                if self.awaiting_keyframe && keyframe && starts_picture(&data.data) {
-                    self.awaiting_keyframe = false;
-                }
-                if self.awaiting_keyframe {
-                    self.request_keyframe(Instant::now(), false);
-                    return;
-                }
+                let joined;
+                let access_unit: &[u8] = match self
+                    .recovery
+                    .admit(codec, source, keyframe, data.contiguous, &data.data)
+                {
+                    Admit::Wait => {
+                        self.request_keyframe(Instant::now(), false);
+                        return;
+                    }
+                    Admit::Skip => return,
+                    Admit::Pass => &data.data,
+                    Admit::PassAfter(mut parameter_sets) => {
+                        parameter_sets.extend_from_slice(&data.data);
+                        joined = parameter_sets;
+                        &joined
+                    }
+                };
                 handler.video(VideoFrame {
-                    data: &data.data,
+                    codec,
+                    data: access_unit,
                     rtp_time: data.time.numer(),
                     keyframe,
                     rotation,
@@ -1479,29 +1531,9 @@ fn add_channels(api: &mut SdpApi, channels: Vec<ChannelConfig>) -> Vec<ChannelId
     ids.into_iter().flatten().collect()
 }
 
-/// Whether an access unit's first IDR slice starts at macroblock 0, so the picture is whole from
-/// its top. A frame whose leading slices were lost still counts as a key frame by NAL type.
-/// `first_mb_in_slice` is the slice header's first field, an Exp-Golomb code that is the single
-/// bit 1 for 0 (ITU-T H.264 sections 7.3.3 and 9.1).
-fn starts_picture(access_unit: &[u8]) -> bool {
-    let mut i = 0;
-    while i + 4 < access_unit.len() {
-        if access_unit[i..i + 3] == [0, 0, 1] {
-            let header = access_unit[i + 3];
-            if header & 0x1f == 5 {
-                return access_unit[i + 4] & 0x80 != 0;
-            }
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Config, Session, bundle_mid, ice_ufrag, starts_picture};
+    use super::{Config, Session, bundle_mid, ice_ufrag};
     use crate::Interfaces;
 
     #[test]
@@ -1509,6 +1541,7 @@ mod tests {
         let session = Session::new(Config {
             interfaces: Interfaces::Loopback,
             relay_only: false,
+            offer_h265: false,
         });
         assert_eq!(session.add_channel("events", true, None).unwrap(), 0);
         assert_eq!(session.add_negotiated_channel("input", 1, true, None).unwrap(), 1);
@@ -1540,14 +1573,23 @@ mod tests {
     }
 
     #[test]
-    fn a_key_frame_resumes_video_only_from_its_first_slice() {
-        let whole = [
-            0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce, 0, 0, 0, 1, 0x65, 0x88, 0x84,
-        ];
-        let tail_slice = [0, 0, 0, 1, 0x65, 0x41, 0x9a];
-        let p_frame = [0, 0, 0, 1, 0x41, 0x9a, 0x02];
-        assert!(starts_picture(&whole));
-        assert!(!starts_picture(&tail_slice));
-        assert!(!starts_picture(&p_frame));
+    fn an_offer_with_h265_puts_it_ahead_of_h264() {
+        let offer = |offer_h265| {
+            let session = Session::new(Config {
+                interfaces: Interfaces::Loopback,
+                relay_only: false,
+                offer_h265,
+            });
+            session.add_video().unwrap();
+            session.create_offer().unwrap()
+        };
+        let with = offer(true);
+        let line = with.lines().find(|l| l.starts_with("m=video")).unwrap();
+        let first = line.split(' ').nth(3).unwrap();
+        assert!(with.contains(&format!("a=rtpmap:{first} H265/90000")), "{line}");
+        assert!(with.contains("H264/90000"));
+        let without = offer(false);
+        assert!(!without.contains("H265"));
+        assert!(without.contains("H264/90000"));
     }
 }

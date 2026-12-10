@@ -26,7 +26,7 @@ open class StreamVideoView: UIView {
     /// Shows a decoded frame. A renderer that failed is flushed first, so one bad frame does not
     /// stop the picture.
     ///
-    /// - Parameter sampleBuffer: A frame from ``H264Decoder``.
+    /// - Parameter sampleBuffer: A frame from ``VideoDecoder``.
     public func enqueue(_ sampleBuffer: CMSampleBuffer) {
         let renderer = displayLayer.sampleBufferRenderer
         if renderer.status == .failed {

@@ -11,7 +11,9 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
 use std::slice;
 
-use rork_stream::{Config, Error, Handler, IceServer, Interfaces, Path, RelayTransport, Session, State, VideoFrame};
+use rork_stream::{
+    Config, Error, Handler, IceServer, Interfaces, Path, RelayTransport, Session, State, VideoCodec, VideoFrame,
+};
 
 /// The call succeeded.
 pub const RORK_STREAM_OK: i32 = 0;
@@ -42,6 +44,11 @@ pub const RORK_STREAM_PATH_RELAY_TCP: i32 = 3;
 /// Media arrives through a TURN server reached over TLS.
 pub const RORK_STREAM_PATH_RELAY_TLS: i32 = 4;
 
+/// The access unit is H.264.
+pub const RORK_STREAM_CODEC_H264: i32 = 0;
+/// The access unit is H.265.
+pub const RORK_STREAM_CODEC_H265: i32 = 1;
+
 /// The callbacks a running session makes, all on the session's own thread.
 ///
 /// Pointers passed to a callback are valid only during that call.
@@ -52,10 +59,18 @@ pub struct RorkStreamCallbacks {
     pub context: *mut c_void,
     /// The session moved to a `RORK_STREAM_STATE_*` state.
     pub on_state: Option<extern "C" fn(context: *mut c_void, state: i32)>,
-    /// A complete H.264 access unit in Annex B form arrived, with the clockwise turn in degrees
-    /// that shows it upright.
+    /// A complete access unit in Annex B form arrived, in the `RORK_STREAM_CODEC_*` format the
+    /// answer chose, with the clockwise turn in degrees that shows it upright.
     pub on_video: Option<
-        extern "C" fn(context: *mut c_void, data: *const u8, len: usize, rtp_time: u64, keyframe: bool, rotation: i32),
+        extern "C" fn(
+            context: *mut c_void,
+            codec: i32,
+            data: *const u8,
+            len: usize,
+            rtp_time: u64,
+            keyframe: bool,
+            rotation: i32,
+        ),
     >,
     /// The data channel at `channel` opened.
     pub on_channel_open: Option<extern "C" fn(context: *mut c_void, channel: i32)>,
@@ -97,8 +112,13 @@ impl Handler for CallbackHandler {
 
     fn video(&mut self, frame: VideoFrame<'_>) {
         if let Some(f) = self.0.on_video {
+            let codec = match frame.codec {
+                VideoCodec::H264 => RORK_STREAM_CODEC_H264,
+                VideoCodec::H265 => RORK_STREAM_CODEC_H265,
+            };
             f(
                 self.0.context,
+                codec,
                 frame.data.as_ptr(),
                 frame.data.len(),
                 frame.rtp_time,
@@ -196,16 +216,25 @@ unsafe fn text<'a>(ptr: *const c_char) -> Option<&'a str> {
 }
 
 /// Creates a session. `interfaces` is a `RORK_STREAM_INTERFACES_*` value. With `relay_only` the
-/// session uses only candidates relayed by the TURN servers it is given.
+/// session uses only candidates relayed by the TURN servers it is given. With `offer_h265` the
+/// video section offers H.265 ahead of H.264, as [`Config::offer_h265`] describes.
 #[unsafe(no_mangle)]
-pub extern "C" fn rork_stream_session_new(interfaces: i32, relay_only: bool) -> *mut RorkStreamSession {
+pub extern "C" fn rork_stream_session_new(
+    interfaces: i32,
+    relay_only: bool,
+    offer_h265: bool,
+) -> *mut RorkStreamSession {
     let interfaces = if interfaces == RORK_STREAM_INTERFACES_LOOPBACK {
         Interfaces::Loopback
     } else {
         Interfaces::All
     };
     Box::into_raw(Box::new(RorkStreamSession {
-        session: Session::new(Config { interfaces, relay_only }),
+        session: Session::new(Config {
+            interfaces,
+            relay_only,
+            offer_h265,
+        }),
     }))
 }
 
@@ -259,7 +288,8 @@ pub unsafe extern "C" fn rork_stream_session_add_ice_server(
     RORK_STREAM_OK
 }
 
-/// Adds the receive-only H.264 video section.
+/// Adds the receive-only video section, which offers H.265 ahead of H.264 when the session was
+/// created with `offer_h265`.
 ///
 /// # Safety
 /// `session` is a live session.

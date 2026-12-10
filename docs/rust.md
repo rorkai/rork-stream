@@ -4,7 +4,7 @@ The crate isn't on crates.io yet. Depend on it through Git, pinned to a release 
 
 ```toml
 [dependencies]
-rork-stream = { git = "https://github.com/rorkai/rork-stream", tag = "0.4.0" }
+rork-stream = { git = "https://github.com/rorkai/rork-stream", tag = "0.5.0" }
 ```
 
 `cargo doc --open -p rork-stream` documents every type. `crates/rork-stream/examples/receive.rs`
@@ -21,7 +21,7 @@ Since 0.4.0 the C ABI is its own crate, `rork-stream-ffi`, and `rork-stream` no 
 from it instead:
 
 ```toml
-rork-stream-ffi = { git = "https://github.com/rorkai/rork-stream", tag = "0.4.0" }
+rork-stream-ffi = { git = "https://github.com/rorkai/rork-stream", tag = "0.5.0" }
 ```
 
 ```rust
@@ -31,6 +31,11 @@ use rork_stream_ffi::{RorkStreamCallbacks, rork_stream_session_new};
 The functions, constants and types keep their names, and `include/rork_stream.h` is unchanged.
 
 ## A session
+
+With `Config::offer_h265` the offer puts H.265 ahead of H.264, and each `VideoFrame` says in
+`codec` which one the answer chose. `rork_stream_session_new` takes the setting as its third
+argument, and the C callback `on_video` gets the codec as its second, one of the
+`RORK_STREAM_CODEC_*` constants, so C code built against an earlier header has to be rebuilt.
 
 ```rust
 let session = Session::new(Config::default());
