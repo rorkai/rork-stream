@@ -28,3 +28,15 @@ xcodebuild -workspace demo/RorkStreamDemo.xcworkspace -scheme RorkStreamDemo \
 ```
 
 [docs/building.md](docs/building.md) explains the layout, the toolchain the crypto bridge needs on macOS, the xcframework and releases, signed ones included. [docs/testing.md](docs/testing.md) covers the network lab, which needs Docker, and the demo with its test sender.
+
+## Pull requests
+
+A pull request title follows Conventional Commits, like the commit subjects. The description has the shape of [.github/pull_request_template.md](.github/pull_request_template.md).
+
+It opens with a summary of at most 40 words that says what the pull request does, with no label, heading or bold, so it stands alone for someone skimming the list. Then come `## Problem`, `## Solution` and `## Verification` in that order, and an optional `## Notes`. There are no other headings and no bold run-in labels. A small change keeps every section and may give each one a single sentence.
+
+The description stays at or under 200 words, not counting code blocks, pictures and table markup. It is written in plain sentences, and a list appears only for parallel items, at most three to a section.
+
+Verification says where the change was checked and what was seen, with its numbers. It never lists where the change was not checked. A real limit of the change, such as an input it does not handle, goes in Notes in one sentence.
+
+The description never asks the reader to act. It has no request to review, merge or release, and says nothing about who decided on the change or asked for it. A declined review finding is answered in its review thread, not in the description.
