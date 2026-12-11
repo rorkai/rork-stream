@@ -30,11 +30,11 @@ jobs:
       - run: xcodebuild -scheme RorkStream -destination 'generic/platform=iOS Simulator' build
       - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
         with:
-          working_directory: ios/demo
+          working_directory: ios/RorkStreamDemo
           install: true
           cache: true
       - run: tuist generate --no-open
-        working-directory: ios/demo
+        working-directory: ios/RorkStreamDemo
       - run: >-
-          xcodebuild -workspace ios/demo/RorkStreamDemo.xcworkspace -scheme RorkStreamDemo
+          xcodebuild -workspace ios/RorkStreamDemo/RorkStreamDemo.xcworkspace -scheme RorkStreamDemo
           -destination 'generic/platform=iOS Simulator' build

@@ -53,11 +53,11 @@ received each frame within 11 ms of Chrome, and half of them within 0.3 ms.
 
 ## Size
 
-The sizes compare `ios/demo/RorkStreamSizeLinked`, which calls every part of the package so the
-linker keeps all of it, with `ios/demo/RorkStreamSizeEmpty`, which shows only text. Both are built
-with `xcodebuild -configuration Release -destination 'generic/platform=iOS'
-CODE_SIGNING_ALLOWED=NO`, their executables stripped with `strip -x` and their apps zipped with
-`zip -9`.
+The sizes compare `ios/RorkStreamDemo/RorkStreamSizeLinked`, which calls every part of the
+package so the linker keeps all of it, with `ios/RorkStreamDemo/RorkStreamSizeEmpty`, which shows
+only text. Both are built with `xcodebuild -configuration Release -destination
+'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO`, their executables stripped with `strip -x` and
+their apps zipped with `zip -9`.
 
 On 2026-12-08, with Xcode 27.2 on the same Mac, the two apps were built against the 0.3.0
 xcframework and against one built from this layout. Since 0.4.0 the C ABI is its own crate,

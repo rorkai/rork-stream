@@ -34,7 +34,7 @@ let package = Package(
         .target(
             name: "RorkStream",
             dependencies: ["CRorkStream"],
-            path: "ios/Sources/RorkStream",
+            path: "ios/RorkStream",
             resources: [.copy("PrivacyInfo.xcprivacy")],
             linkerSettings: [
                 .linkedFramework("Security"),

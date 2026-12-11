@@ -22,8 +22,8 @@ On macOS, CI also builds the xcframework, the Swift package and the demo app:
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 scripts/build-xcframework.sh
 xcodebuild -scheme RorkStream -destination 'generic/platform=iOS Simulator' build
-(cd ios/demo && mise exec -- tuist generate --no-open)
-xcodebuild -workspace ios/demo/RorkStreamDemo.xcworkspace -scheme RorkStreamDemo \
+(cd ios/RorkStreamDemo && mise exec -- tuist generate --no-open)
+xcodebuild -workspace ios/RorkStreamDemo/RorkStreamDemo.xcworkspace -scheme RorkStreamDemo \
   -destination 'generic/platform=iOS Simulator' build
 ```
 
