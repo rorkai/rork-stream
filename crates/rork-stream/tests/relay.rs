@@ -1,7 +1,7 @@
 //! Runs the client against the test sender through a TURN server on the loopback interface.
 
-use std::io;
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -43,11 +43,26 @@ impl Handler for Collect {
     }
 }
 
-/// A TURN server on a loopback UDP port, run on its own thread until dropped.
+/// A TURN server on a loopback port, run on its own thread until dropped. Its allocations relay
+/// over UDP, whichever transport reaches the server.
 struct Relay {
     address: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// The socket a TURN server takes its clients on.
+enum Listen {
+    Udp(UdpSocket),
+    Tcp(TcpListener),
+}
+
+/// A client connected to a TURN server over TCP, with the bytes that do not make a whole message
+/// yet.
+struct TcpClient {
+    stream: TcpStream,
+    address: SocketAddr,
+    pending: Vec<u8>,
 }
 
 impl Relay {
@@ -56,26 +71,93 @@ impl Relay {
     }
 
     fn listen(listen: UdpSocket) -> Relay {
-        listen.set_nonblocking(true).unwrap();
-        let address = listen.local_addr().unwrap();
+        Relay::serve(Listen::Udp(listen), Duration::ZERO)
+    }
+
+    /// A server over UDP that answers nothing for `delay`, so that a relay on it allocates after
+    /// relays on servers that answer at once.
+    fn start_late(delay: Duration) -> Relay {
+        Relay::serve(Listen::Udp(UdpSocket::bind("127.0.0.1:0").unwrap()), delay)
+    }
+
+    /// A server over TCP, as a `turn:` URL with `?transport=tcp` reaches it.
+    fn start_tcp() -> Relay {
+        Relay::serve(Listen::Tcp(TcpListener::bind("127.0.0.1:0").unwrap()), Duration::ZERO)
+    }
+
+    fn serve(listen: Listen, delay: Duration) -> Relay {
+        let (transport, address) = match &listen {
+            Listen::Udp(udp) => {
+                udp.set_nonblocking(true).unwrap();
+                (TransportType::Udp, udp.local_addr().unwrap())
+            }
+            Listen::Tcp(tcp) => {
+                tcp.set_nonblocking(true).unwrap();
+                (TransportType::Tcp, tcp.local_addr().unwrap())
+            }
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let thread = std::thread::spawn(move || {
+            std::thread::sleep(delay);
             let base = Instant::now();
             let now = || TurnInstant::from_nanos(base.elapsed().as_nanos() as i64);
-            let mut server = TurnServer::new(TransportType::Udp, address, "test".into());
+            let mut server = TurnServer::new(transport, address, "test".into());
             server.add_user("user".into(), "password".into());
-            let mut sockets = vec![listen];
+            let (mut sockets, listener) = match listen {
+                Listen::Udp(udp) => (vec![udp], None),
+                Listen::Tcp(tcp) => (Vec::new(), Some(tcp)),
+            };
+            let mut clients = Vec::<TcpClient>::new();
             let mut buf = [0u8; 2048];
             while !stopping.load(Ordering::Relaxed) {
                 let mut idle = true;
+                while let Some(Ok((stream, from))) = listener.as_ref().map(TcpListener::accept) {
+                    stream.set_nonblocking(true).unwrap();
+                    clients.push(TcpClient {
+                        stream,
+                        address: from,
+                        pending: Vec::new(),
+                    });
+                }
                 for i in 0..sockets.len() {
                     let local = sockets[i].local_addr().unwrap();
                     while let Ok((n, from)) = sockets[i].recv_from(&mut buf) {
                         idle = false;
                         let transmit = Transmit::new(&buf[..n], TransportType::Udp, from, local);
                         if let Some(reply) = server.recv(transmit, now()) {
-                            send(&sockets, reply.from, reply.to, &reply.data.build());
+                            route(
+                                &sockets,
+                                &mut clients,
+                                reply.transport,
+                                reply.from,
+                                reply.to,
+                                &reply.data.build(),
+                            );
+                        }
+                    }
+                }
+                for i in 0..clients.len() {
+                    while let Ok(n) = clients[i].stream.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        idle = false;
+                        clients[i].pending.extend_from_slice(&buf[..n]);
+                    }
+                    while let Some(length) = whole_message(&clients[i].pending) {
+                        let message: Vec<u8> = clients[i].pending.drain(..length).collect();
+                        let from = clients[i].address;
+                        let transmit = Transmit::new(&message[..], TransportType::Tcp, from, address);
+                        if let Some(reply) = server.recv(transmit, now()) {
+                            route(
+                                &sockets,
+                                &mut clients,
+                                reply.transport,
+                                reply.from,
+                                reply.to,
+                                &reply.data.build(),
+                            );
                         }
                     }
                 }
@@ -107,7 +189,14 @@ impl Relay {
                     }
                 }
                 while let Some(transmit) = server.poll_transmit(now()) {
-                    send(&sockets, transmit.from, transmit.to, &transmit.data);
+                    route(
+                        &sockets,
+                        &mut clients,
+                        transmit.transport,
+                        transmit.from,
+                        transmit.to,
+                        &transmit.data,
+                    );
                 }
                 if idle {
                     std::thread::sleep(Duration::from_millis(1));
@@ -118,6 +207,45 @@ impl Relay {
             address,
             stop,
             thread: Some(thread),
+        }
+    }
+}
+
+/// The length of the first whole message in what a client sent over TCP, a STUN message or a
+/// ChannelData message padded to four bytes (RFC 8656 section 12.5), or `None` until all of it
+/// has come.
+fn whole_message(pending: &[u8]) -> Option<usize> {
+    let header = pending.get(..4)?;
+    let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+    let whole = if header[0] & 0xc0 == 0 {
+        20 + length
+    } else {
+        (4 + length).next_multiple_of(4)
+    };
+    (pending.len() >= whole).then_some(whole)
+}
+
+/// Sends what the server produced, to a TCP client or out of one of its UDP sockets.
+fn route(
+    sockets: &[UdpSocket],
+    clients: &mut [TcpClient],
+    transport: TransportType,
+    from: SocketAddr,
+    to: SocketAddr,
+    data: &[u8],
+) {
+    if transport != TransportType::Tcp {
+        return send(sockets, from, to, data);
+    }
+    let Some(client) = clients.iter_mut().find(|c| c.address == to) else {
+        return;
+    };
+    let mut rest = data;
+    while !rest.is_empty() {
+        match client.stream.write(rest) {
+            Ok(n) => rest = &rest[n..],
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(1)),
+            Err(_) => return,
         }
     }
 }
@@ -198,6 +326,48 @@ fn the_direct_path_wins_the_race_when_it_works() {
     let (paths, frames) = stream(&relay, false);
     assert!(frames >= 30, "got {frames} frames");
     assert_eq!(paths, [Path::Direct]);
+}
+
+#[test]
+fn a_udp_relay_wins_over_a_tcp_relay_that_allocated_first() {
+    let tcp = Relay::start_tcp();
+    let udp = Relay::start_late(Duration::from_secs(1));
+    let sender = Sender::new(Video::synthetic(120, 30, 20_000, 60), [127, 0, 0, 1].into());
+    let session = Session::new(Config {
+        interfaces: Interfaces::Loopback,
+        relay_only: true,
+        offer_h265: false,
+    });
+    for url in [
+        format!("turn:{}?transport=tcp", tcp.address),
+        format!("turn:{}", udp.address),
+    ] {
+        session.add_ice_server(IceServer {
+            url,
+            username: Some("user".into()),
+            credential: Some("password".into()),
+        });
+    }
+    session.add_video().unwrap();
+    let offer = session.create_offer().unwrap();
+    session.apply_answer(&sender.answer(&offer).unwrap()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    session.start(Box::new(Collect(tx))).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (mut paths, mut frames) = (Vec::new(), 0);
+    while Instant::now() < deadline && frames < 30 {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Seen::Path(path)) => {
+                paths.push(path);
+                frames = 0;
+            }
+            Ok(Seen::Frame) if paths.last() == Some(&Path::Relay(RelayTransport::Udp)) => frames += 1,
+            Ok(_) | Err(_) => {}
+        }
+    }
+    session.stop();
+    assert_eq!(paths.last(), Some(&Path::Relay(RelayTransport::Udp)), "paths {paths:?}");
+    assert_eq!(frames, 30, "frames through the UDP relay");
 }
 
 #[test]

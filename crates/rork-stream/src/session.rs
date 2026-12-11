@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{JoinHandle, ThreadId};
@@ -18,7 +18,7 @@ use str0m::format::Codec;
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::rtp::{Ssrc, VideoOrientation};
-use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
+use str0m::{Candidate, CandidateKind, Event, IceConnectionState, Input, Output, Rtc};
 
 use crate::nat64::Prefix;
 use crate::net::{self, Interfaces};
@@ -1181,12 +1181,11 @@ impl Loop {
     /// Hands one thing a relay delivered to str0m, a new relayed candidate or a peer's packet.
     fn deliver(&mut self, relay: usize, delivery: Delivery) {
         match delivery {
-            Delivery::Allocated { relayed, local } => {
-                if let Ok(candidate) = Candidate::relayed(relayed, local, "udp") {
-                    self.relayed[relay] = self.rtc.add_local_candidate(candidate).cloned();
-                    self.gathered
-                        .extend(self.relayed[relay].as_ref().map(Candidate::to_sdp_string));
-                }
+            Delivery::Allocated { relayed } => {
+                let candidate = relayed_candidate(relayed, self.relays[relay].url.transport, relay);
+                self.relayed[relay] = self.rtc.add_local_candidate(candidate).cloned();
+                self.gathered
+                    .extend(self.relayed[relay].as_ref().map(Candidate::to_sdp_string));
             }
             Delivery::Data { peer, data } => {
                 self.input_path = Some(Path::Relay(self.relays[relay].url.transport));
@@ -1414,6 +1413,31 @@ fn mids(sdp: &str) -> Vec<&str> {
     sdp.lines()
         .filter_map(|line| line.trim().strip_prefix("a=mid:"))
         .collect()
+}
+
+/// The candidate for what the relay at `index` in the session's list allocated. Its priority
+/// (RFC 8445 section 5.1.2.1) ranks it by the transport that reaches the TURN server, then by the
+/// order the servers were added in. str0m would rank relayed candidates in the order their
+/// allocations finished, and the controlling side keeps the best pair that works, so a TCP or TLS
+/// relay that allocated first would keep a session off a UDP relay that works too.
+fn relayed_candidate(relayed: SocketAddr, transport: RelayTransport, index: usize) -> Candidate {
+    let local_preference = 65_535 - index.min(65_535) as u32;
+    let priority = transport.type_preference() << 24 | local_preference << 8 | 255;
+    let unspecified = match relayed {
+        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+    };
+    Candidate::from_parts(
+        format!("relay{index}"),
+        1,
+        Protocol::Udp,
+        priority,
+        relayed,
+        CandidateKind::Relayed,
+        Some(unspecified),
+        None,
+        None,
+    )
 }
 
 /// A relay for every `turn:` and `turns:` server, each polled under its own token.
