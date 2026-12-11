@@ -30,7 +30,7 @@ func app(_ name: String, info: [String: Plist.Value] = [:], dependencies: [Targe
 
 let project = Project(
     name: "RorkStreamDemo",
-    packages: [.package(path: "..")],
+    packages: [.package(path: "../..")],
     targets: [
         app(
             "RorkStreamDemo",

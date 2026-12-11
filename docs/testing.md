@@ -43,10 +43,11 @@ rate, so the test sender's `--fps` sets the pace and should match the clip. `--r
 marks every frame as turned, so a receiver shows it upright by turning it 90 degrees clockwise.
 
 In a second terminal, generate the demo project with [Tuist](https://tuist.dev), which
-[mise](https://mise.jdx.dev) installs at the version `demo/mise.toml` and `demo/mise.lock` pin, and open it:
+[mise](https://mise.jdx.dev) installs at the version `ios/demo/mise.toml` and
+`ios/demo/mise.lock` pin, and open it:
 
 ```sh
-cd demo && mise install && mise exec -- tuist generate
+cd ios/demo && mise install && mise exec -- tuist generate
 ```
 
 Run `RorkStreamDemo` on a simulator and tap Connect. The simulator reaches the test sender on the

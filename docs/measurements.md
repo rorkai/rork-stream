@@ -53,8 +53,8 @@ received each frame within 11 ms of Chrome, and half of them within 0.3 ms.
 
 ## Size
 
-The sizes compare `demo/RorkStreamSizeLinked`, which calls every part of the package so the
-linker keeps all of it, with `demo/RorkStreamSizeEmpty`, which shows only text. Both are built
+The sizes compare `ios/demo/RorkStreamSizeLinked`, which calls every part of the package so the
+linker keeps all of it, with `ios/demo/RorkStreamSizeEmpty`, which shows only text. Both are built
 with `xcodebuild -configuration Release -destination 'generic/platform=iOS'
 CODE_SIGNING_ALLOWED=NO`, their executables stripped with `strip -x` and their apps zipped with
 `zip -9`.
