@@ -7,14 +7,14 @@
 | `crates/rork-stream` | The client library's Rust API |
 | `crates/rork-stream-ffi` | The C ABI (`include/rork_stream.h`), a Rust library that `scripts/build-xcframework.sh` builds as the xcframework's static library |
 | `crates/test-sender` | The sender the tests and the demo stream from: an ICE-lite peer that loops an H.264 file and echoes data channel messages |
-| `Package.swift`, `ios/Sources/` | `RorkStream`, the Swift package: the session, a VideoToolbox decoder and a display view |
+| `Package.swift`, `ios/RorkStream/` | `RorkStream`, the Swift package: the session, a VideoToolbox decoder and a display view |
 | `scripts/build-xcframework.sh` | Builds the library from source into `build/CRorkStream.xcframework` |
 | `scripts/release.sh` | Publishes a release whose prebuilt xcframework SwiftPM downloads |
 | `scripts/net-lab/` | A Docker lab that streams through coturn and NAT64, and across a change of network |
-| `ios/demo/` | A Tuist workspace with `RorkStreamDemo`, an iOS app that connects to the test sender, shows the video and measures touch round trips, and the two apps that [measure the package's size](measurements.md#size) |
+| `ios/RorkStreamDemo/` | A Tuist workspace with `RorkStreamDemo`, an iOS app that connects to the test sender, shows the video and measures touch round trips, and the two apps that [measure the package's size](measurements.md#size) |
 
 `Package.swift` stays at the root, because SwiftPM resolves a package by URL only from a manifest
-there. Its target reads the Swift sources from `ios/Sources/RorkStream`.
+there. Its target reads the Swift sources from `ios/RorkStream`.
 
 ## Build and test the Rust crates
 
