@@ -61,9 +61,11 @@ and echoes on it.
 
 To reach a sender through a relay, add TURN servers before the offer. The session allocates a
 relayed candidate on each once it starts and races them against the direct path, and the handler's
-`path` reports which one media took. `Config::relay_only` skips the direct path, as for a retry
-after it failed. A session with no direct path whose relays all failed reports `State::Failed`,
-then `Closed`.
+`path` reports which one media took. When several paths work, the direct path wins, then a relay
+reached over UDP, then TCP, then TLS, and among relays reached the same way the server added first.
+A relay over TCP or TLS sends each write at once rather than holding small ones back for Nagle's
+algorithm. `Config::relay_only` skips the direct path, as for a retry after it failed. A session
+with no direct path whose relays all failed reports `State::Failed`, then `Closed`.
 
 ```rust
 session.add_ice_server(IceServer {

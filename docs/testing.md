@@ -11,11 +11,11 @@ cargo test
 message comes back. It also turns the picture while streaming and checks that every frame after
 each turn reports it, including the frames that do not carry the extension.
 `crates/rork-stream/tests/relay.rs` runs a TURN server in the test process and checks that a
-relay-only session streams through it, that the direct path wins the race when it works, and
-that a relay-only session fails when its relay is unreachable. With `Sender::set_signaled_only`
-the test sender lets in packets only from candidates that signaling named, so a relay-only session
-reaches it only once the relayed candidate that `local_candidate` reported is passed to
-`Sender::add_remote_candidate`.
+relay-only session streams through it, that the direct path wins the race when it works, that a
+relay over UDP takes over from a relay over TCP that allocated first, and that a relay-only session
+fails when its relay is unreachable. With `Sender::set_signaled_only` the test sender lets in
+packets only from candidates that signaling named, so a relay-only session reaches it only once the
+relayed candidate that `local_candidate` reported is passed to `Sender::add_remote_candidate`.
 
 `scripts/net-lab/turn.sh` runs the receiver through [coturn](https://github.com/coturn/coturn)
 in Docker, with the sender's address unreachable and with all UDP blocked, and prints the path,

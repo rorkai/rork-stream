@@ -46,6 +46,19 @@ pub enum RelayTransport {
     Tls = 3,
 }
 
+impl RelayTransport {
+    /// The type preference (RFC 8445 section 5.1.2.1) of a candidate relayed over this transport.
+    /// UDP ranks above TCP and TCP above TLS, as libwebrtc ranks them (`p2p/base/port.h`), because
+    /// a stream over TCP waits for every lost packet to come again before it passes on the next.
+    pub(crate) fn type_preference(self) -> u32 {
+        match self {
+            RelayTransport::Udp => 2,
+            RelayTransport::Tcp => 1,
+            RelayTransport::Tls => 0,
+        }
+    }
+}
+
 /// A TURN server as its URL names it (RFC 7065 section 3.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ServerUrl {
@@ -106,8 +119,8 @@ enum Socket {
 
 /// What a relay passes back to the session's loop.
 pub(crate) enum Delivery {
-    /// The server allocated `relayed`, reached from the local address `local`.
-    Allocated { relayed: SocketAddr, local: SocketAddr },
+    /// The server allocated `relayed`.
+    Allocated { relayed: SocketAddr },
     /// The peer at `peer` sent `data` to the relayed address.
     Data { peer: SocketAddr, data: Vec<u8> },
 }
@@ -189,7 +202,7 @@ impl Relay {
         while let Some(server) = self.remaining.pop() {
             let opened = match self.url.transport {
                 RelayTransport::Udp => open_udp(server).map(Socket::Udp),
-                RelayTransport::Tcp | RelayTransport::Tls => TcpStream::connect(server).map(|stream| Socket::Tcp {
+                RelayTransport::Tcp | RelayTransport::Tls => open_tcp(server).map(|stream| Socket::Tcp {
                     stream,
                     connected: false,
                 }),
@@ -420,7 +433,6 @@ impl Relay {
     fn pump(&mut self, now: Instant, out: &mut Vec<Delivery>) {
         let turn_now = self.turn_now(now);
         let Some(client) = &mut self.client else { return };
-        let local = client.local_addr();
         let mut pending = Vec::new();
         let mut ready = Vec::new();
         let mut failed = false;
@@ -445,7 +457,7 @@ impl Relay {
                     self.give_up = None;
                     self.attempt = None;
                     self.remaining.clear();
-                    out.push(Delivery::Allocated { relayed, local });
+                    out.push(Delivery::Allocated { relayed });
                 }
                 TurnEvent::AllocationCreateFailed(_) => failed = true,
                 TurnEvent::ChannelCreated(_, peer) => ready.push(peer.ip()),
@@ -557,6 +569,14 @@ impl Relay {
     fn turn_now(&self, now: Instant) -> TurnInstant {
         TurnInstant::from_nanos(now.saturating_duration_since(self.base).as_nanos() as i64)
     }
+}
+
+// Nagle's algorithm would hold a small write, such as a touch on a data channel, until the server
+// acknowledged the last one, which adds up to a round trip to every input.
+fn open_tcp(server: SocketAddr) -> io::Result<TcpStream> {
+    let stream = TcpStream::connect(server)?;
+    stream.set_nodelay(true)?;
+    Ok(stream)
 }
 
 fn open_udp(server: SocketAddr) -> io::Result<UdpSocket> {
