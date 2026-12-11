@@ -2,7 +2,7 @@
 
 # rork-stream
 
-**Receive-only WebRTC for iOS, in Rust.**<br>
+**Native WebRTC receiver for live video on iOS.**<br>
 Live H.264 or H.265 video and data channels from any WebRTC sender, decoded with VideoToolbox.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/rorkai/rork-stream/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/rorkai/rork-stream/actions/workflows/ci.yml)
