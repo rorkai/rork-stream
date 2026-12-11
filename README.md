@@ -117,7 +117,7 @@ cargo run --release -p test-sender -- --fps 30 build/sample-30fps.h264
 In a second terminal, generate the demo project:
 
 ```sh
-cd demo && mise install && mise exec -- tuist generate
+cd ios/demo && mise install && mise exec -- tuist generate
 ```
 
 Then run `RorkStreamDemo` on a simulator and tap Connect. [Testing](docs/testing.md#demo) has
