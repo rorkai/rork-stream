@@ -4,7 +4,7 @@ The crate isn't on crates.io yet. Depend on it through Git, pinned to a release 
 
 ```toml
 [dependencies]
-rork-stream = { git = "https://github.com/rorkai/rork-stream", tag = "0.5.0" }
+rork-stream = { git = "https://github.com/rorkai/rork-stream", tag = "0.5.1" }
 ```
 
 `cargo doc --open -p rork-stream` documents every type. `crates/rork-stream/examples/receive.rs`
@@ -21,7 +21,7 @@ Since 0.4.0 the C ABI is its own crate, `rork-stream-ffi`, and `rork-stream` no 
 from it instead:
 
 ```toml
-rork-stream-ffi = { git = "https://github.com/rorkai/rork-stream", tag = "0.5.0" }
+rork-stream-ffi = { git = "https://github.com/rorkai/rork-stream", tag = "0.5.1" }
 ```
 
 ```rust

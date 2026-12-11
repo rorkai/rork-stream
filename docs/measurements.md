@@ -65,12 +65,17 @@ xcframework and against one built from this layout. Since 0.4.0 the C ABI is its
 was built as a Rust library and a static library together, which turns LTO off for the static
 library.
 
-| What | 0.3.0 | Since 0.4.0 |
-|---|---|---|
-| Static library in the xcframework, per platform | 93 MB | 12 MB |
-| Release zip of the xcframework | 44 MB | 7.2 MB |
-| Added to the executable of a Release arm64 app, stripped | 6.79 MB | 2.34 MB |
-| Added to that app zipped | 2.31 MB | 1.44 MB |
+On 2026-12-11, with Xcode 27.2, the two apps were built against the 0.5.1 release. Since 0.5.1
+the build script prelinks the Rust code into one object that exports only the C API, as
+[building](building.md#build-the-xcframework) describes. That cuts the static library from 12 MB
+to 8 MB, and an app grows by 17 KB more than with the same code built without the prelink.
+
+| What | 0.3.0 | 0.4.0 to 0.5.0 | Since 0.5.1 |
+|---|---|---|---|
+| Static library in the xcframework, per platform | 93 MB | 12 MB | 8.0 MB |
+| Release zip of the xcframework | 44 MB | 7.2 MB | 4.6 MB |
+| Added to the executable of a Release arm64 app, stripped | 6.79 MB | 2.34 MB | 2.35 MB |
+| Added to that app zipped | 2.31 MB | 1.44 MB | 1.44 MB |
 
 On 2026-12-02, an earlier version of the library, before trickle ICE and negotiated data
 channels, added 4.47 MB to the stripped executable and 2.29 MB to the zipped app.

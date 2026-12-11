@@ -11,7 +11,7 @@ Live H.264 or H.265 video and data channels from any WebRTC sender, decoded with
 [![iOS](https://img.shields.io/badge/iOS-17%2B-000?style=flat-square)](./Package.swift)
 [![SwiftPM](https://img.shields.io/badge/SwiftPM-compatible-f05138?style=flat-square)](./Package.swift)
 
-[Quick start](#quick-start) · [Architecture](#architecture) · [How it works](#how-it-works) · [Docs](#going-deeper)
+[Installation](#installation) · [Quick start](#quick-start) · [Architecture](#architecture) · [How it works](#how-it-works) · [Docs](#going-deeper)
 
 </div>
 
@@ -45,14 +45,16 @@ sender exchanges them.
 - **Low latency.** The first decoded frame reached the display layer 17–31 ms after DTLS
   connected, on a simulator over loopback ([measurements](docs/measurements.md)).
 
-## Quick start
+## Installation
 
 Add the package in Xcode by its URL, or in `Package.swift`, and depend on the `RorkStream`
 product:
 
 ```swift
-.package(url: "https://github.com/rorkai/rork-stream", from: "0.5.0"),
+.package(url: "https://github.com/rorkai/rork-stream", from: "0.5.1"),
 ```
+
+## Quick start
 
 Make an offer, send it to your sender, apply its answer and start. The delegate decodes each
 frame and shows it, and asks the sender for a key frame when the decoder falls behind. Keep the
