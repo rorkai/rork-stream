@@ -38,9 +38,10 @@ scripts/build-xcframework.sh
 
 The script prelinks the Rust code of each platform's static library with `ld -r` into one object
 that exports only the functions in `include/rork_stream.h` and keeps the Rust runtime private, so
-an app can link rork-stream next to any other Rust library. It fails when the library exports
-anything else. The crypto backend's Swift CryptoKit bridge stays a separate object, because
-Xcode's linker fails on Swift metadata inside a prelinked object.
+an app can link rork-stream next to any other Rust library. The crypto backend's Swift CryptoKit
+bridge stays a separate object, because Xcode's linker fails on Swift metadata inside a
+prelinked object. The script fails when the prelinked object exports anything else, or when the
+bridge object defines a Rust symbol.
 
 Then add the checkout by path. If Xcode resolved the package before the build, reset its package
 caches so it reads the manifest again.

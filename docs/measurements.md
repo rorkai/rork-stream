@@ -68,7 +68,7 @@ library.
 On 2026-12-11, with Xcode 27.2, the two apps were built against the 0.5.1 release. Since 0.5.1
 the build script prelinks the Rust code into one object that exports only the C API, as
 [building](building.md#build-the-xcframework) describes. That cuts the static library from 12 MB
-to 8 MB, and an app grows by 17 KB more than with 0.5.0.
+to 8 MB, and an app grows by 17 KB more than with the same code built without the prelink.
 
 | What | 0.3.0 | 0.4.0 to 0.5.0 | Since 0.5.1 |
 |---|---|---|---|
