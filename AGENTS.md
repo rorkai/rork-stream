@@ -6,11 +6,16 @@ A receive-only WebRTC client, with a Rust core on str0m and a Swift package that
 
 This repository is public. Nothing internal to its maintainers may appear in it. That means no internal products, services, vendors, infrastructure or stack, no people, conversations, thread or ticket IDs, machine paths, regions or customer data, and none of the history behind a change. The rule covers code, tests, examples, fixtures, docs, commit messages, pull request text, issues and review replies. Use invented names such as example.com and Acme. Before you push, search everything you are about to publish, the tree and the new commits alike, for the names you know from your own work.
 
+## Write US English
+
+Code, identifiers, tests, docs, commit messages, pull request text and review replies are written in US English, such as color, behavior, license and canceled. CI runs [typos](https://github.com/crate-ci/typos) 1.53.0 with the configuration in [`_typos.toml`](_typos.toml), which also rejects British spellings that typos accepts on its own, and `typos -w` fixes what it reports. Names that come from a dependency or an Apple API keep their spelling, such as `touchesCancelled`.
+
 ## Build and test
 
 These are the commands CI runs.
 
 ```sh
+typos
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
