@@ -8,7 +8,7 @@ This repository is public. Nothing internal to its maintainers may appear in it.
 
 ## Write US English
 
-Code, identifiers, tests, docs, commit messages, pull request text and review replies are written in US English, such as color, behavior, license and canceled. CI runs [typos](https://github.com/crate-ci/typos) 1.53.0 with the configuration in [`_typos.toml`](_typos.toml), which also rejects British spellings that typos accepts on its own, and `typos -w` fixes what it reports. Names that come from a dependency or an Apple API keep their spelling, such as `touchesCancelled`.
+Code, identifiers, tests, docs, commit messages, pull request text and review replies are written in US English, such as color, behavior, license and canceled. CI runs [typos](https://github.com/crate-ci/typos) 1.53.0 with the configuration in [`.typos.toml`](.typos.toml), which also rejects British spellings that typos accepts on its own, and `typos -w` fixes what it reports. Names that come from a dependency or an Apple API keep their spelling, such as `touchesCancelled`.
 
 ## Build and test
 
